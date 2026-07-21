@@ -25,6 +25,12 @@
         }
         .upload-box:hover { border-color:var(--color-primary);background:rgba(0,242,254,0.04); }
         .upload-box.done { border-color:#22c55e;border-style:solid; }
+        .upload-box.done .photo-circle,
+        .upload-box.done .id-thumb,
+        .upload-box.done .done-text { display: block; }
+        .upload-box.done .upload-icon { display: none; }
+        .upload-box.done.is-pdf-box .id-thumb { display: none; }
+        .upload-box.done.is-pdf-box .upload-icon { display: block; color: #ef4444 !important; }
         .photo-circle {
             width:72px;height:72px;border-radius:50%;object-fit:cover;
             border:2px solid rgba(0,242,254,0.4);margin:0 auto 8px;display:none;
@@ -78,6 +84,8 @@
                 {% endif %}
 
                 <form action="/register" method="post" enctype="multipart/form-data">
+                    <input type="hidden" name="existing_photo" value="{{ form_data.existing_photo if form_data and form_data.existing_photo else '' }}">
+                    <input type="hidden" name="existing_id" value="{{ form_data.existing_id if form_data and form_data.existing_id else '' }}">
 
                     <div class="form-group">
                         <label class="form-label">Full Name</label>
@@ -85,19 +93,19 @@
                         <input type="text" name="fullname" class="form-control" value="{{ google_info.fullname }}" readonly
                                style="opacity:0.7;cursor:not-allowed;" title="Pre-filled from Google">
                         {% else %}
-                        <input type="text" name="fullname" class="form-control" required>
+                        <input type="text" name="fullname" class="form-control" value="{{ form_data.fullname if form_data and form_data.fullname else '' }}" required>
                         {% endif %}
                     </div>
 
                     <div class="form-grid">
                         <div class="form-group">
                             <label class="form-label">Username</label>
-                            <input type="text" name="username" class="form-control" required
+                            <input type="text" name="username" class="form-control" value="{{ form_data.username if form_data and form_data.username else '' }}" required
                                    placeholder="Choose a unique username">
                         </div>
                         <div class="form-group">
                             <label class="form-label">Contact Number</label>
-                            <input type="text" name="contact" class="form-control" required>
+                            <input type="text" name="contact" class="form-control" value="{{ form_data.contact if form_data and form_data.contact else '' }}" required>
                         </div>
                     </div>
 
@@ -107,22 +115,22 @@
                         <input type="email" name="email" class="form-control" value="{{ google_info.email }}" readonly
                                style="opacity:0.7;cursor:not-allowed;" title="Pre-filled from Google">
                         {% else %}
-                        <input type="email" name="email" class="form-control" required>
+                        <input type="email" name="email" class="form-control" value="{{ form_data.email if form_data and form_data.email else '' }}" required>
                         {% endif %}
                     </div>
 
                     <div class="form-grid">
                         <div class="form-group">
                             <label class="form-label">City</label>
-                            <input type="text" name="city" class="form-control" required>
+                            <input type="text" name="city" class="form-control" value="{{ form_data.city if form_data and form_data.city else '' }}" required>
                         </div>
                         <div class="form-group">
                             <label class="form-label">Gender</label>
                             <select name="gender" class="form-control" required>
-                                <option value="" disabled selected>Select Gender</option>
-                                <option value="Male">Male</option>
-                                <option value="Female">Female</option>
-                                <option value="Other">Other</option>
+                                <option value="" disabled {{ 'selected' if (not form_data or not form_data.gender) else '' }}>Select Gender</option>
+                                <option value="Male" {{ 'selected' if (form_data and form_data.gender == 'Male') else '' }}>Male</option>
+                                <option value="Female" {{ 'selected' if (form_data and form_data.gender == 'Female') else '' }}>Female</option>
+                                <option value="Other" {{ 'selected' if (form_data and form_data.gender == 'Other') else '' }}>Other</option>
                             </select>
                         </div>
                     </div>
@@ -133,23 +141,26 @@
                         <div class="upload-grid">
 
                             <!-- Profile Photo -->
-                            <div class="upload-box" id="photoBox" onclick="document.getElementById('photoInput').click()">
-                                <img id="photoPreview" class="photo-circle" alt="Preview">
-                                <i class="fa-solid fa-camera upload-icon" id="photoIcon" style="color:var(--color-primary);"></i>
+                            <div class="upload-box {{ 'done' if (form_data and form_data.existing_photo) else '' }}" id="photoBox" onclick="document.getElementById('photoInput').click()">
+                                <img id="photoPreview" class="photo-circle" alt="Preview"
+                                     src="{{ ('/uploads/' ~ form_data.existing_photo) if (form_data and form_data.existing_photo) else '' }}">
+                                <i class="fa-solid fa-camera upload-icon" id="photoIcon" style="color: var(--color-primary);"></i>
                                 <div class="upload-label">Profile Photo</div>
                                 <p class="upload-hint">Your face — shown to others</p>
                                 <p class="done-text" id="photoDone"><i class="fa-solid fa-circle-check"></i> Photo selected</p>
-                                <input type="file" name="file" id="photoInput" accept="image/*" style="display:none;" required onchange="handlePhoto(this)">
+                                <input type="file" name="file" id="photoInput" accept="image/*" style="display:none;" {{ 'required' if (not form_data or not form_data.existing_photo) else '' }} onchange="handlePhoto(this)">
                             </div>
 
                             <!-- ID Proof -->
-                            <div class="upload-box" id="idBox" onclick="document.getElementById('idInput').click()">
-                                <img id="idPreview" class="id-thumb" alt="ID Preview">
-                                <i class="fa-solid fa-id-card upload-icon" id="idIcon" style="color:#a78bfa;"></i>
+                            {% set is_pdf = true if (form_data and form_data.existing_id and form_data.existing_id.endswith('.pdf')) else false %}
+                            <div class="upload-box {{ 'done' if (form_data and form_data.existing_id) else '' }} {{ 'is-pdf-box' if is_pdf else '' }}" id="idBox" onclick="document.getElementById('idInput').click()">
+                                <img id="idPreview" class="id-thumb" alt="ID Preview"
+                                     src="{{ ('/uploads/' ~ form_data.existing_id) if (form_data and form_data.existing_id and not is_pdf) else '' }}">
+                                <i class="{{ 'fa-solid fa-file-pdf upload-icon' if is_pdf else 'fa-solid fa-id-card upload-icon' }}" id="idIcon" style="color:#a78bfa;"></i>
                                 <div class="upload-label">ID / Aadhaar Proof</div>
                                 <p class="upload-hint">For safety verification only</p>
                                 <p class="done-text" id="idDone"><i class="fa-solid fa-circle-check"></i> ID selected</p>
-                                <input type="file" name="id_file" id="idInput" accept="image/*,.pdf" style="display:none;" required onchange="handleId(this)">
+                                <input type="file" name="id_file" id="idInput" accept="image/*,.pdf" style="display:none;" {{ 'required' if (not form_data or not form_data.existing_id) else '' }} onchange="handleId(this)">
                             </div>
 
                         </div>
@@ -163,11 +174,11 @@
                     <div class="form-grid">
                         <div class="form-group">
                             <label class="form-label">Password</label>
-                            <input type="password" name="password" class="form-control" required>
+                            <input type="password" name="password" class="form-control" value="{{ form_data.password if form_data and form_data.password else '' }}" required>
                         </div>
                         <div class="form-group">
                             <label class="form-label">Confirm Password</label>
-                            <input type="password" name="confirm_password" class="form-control" required>
+                            <input type="password" name="confirm_password" class="form-control" value="{{ form_data.confirm_password if form_data and form_data.confirm_password else '' }}" required>
                         </div>
                     </div>
                     {% endif %}

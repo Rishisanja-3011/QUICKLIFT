@@ -564,10 +564,17 @@ def generate_otp():
     return str(random.randint(100000, 999999))
 
 def send_otp_email(email, otp):
-    msg = Message("QuickLift OTP Verification",
-                  sender=app.config['MAIL_USERNAME'], recipients=[email])
-    msg.body = f"<-----------QuickLift---------->\n Your OTP for QuickLift verification is: {otp}"
-    mail.send(msg)
+    try:
+        msg = Message("QuickLift OTP Verification",
+                      sender=app.config['MAIL_USERNAME'], recipients=[email])
+        msg.body = f"<-----------QuickLift---------->\n Your OTP for QuickLift verification is: {otp}"
+        mail.send(msg)
+        print(f"[SUCCESS] OTP email sent successfully to {email}")
+        return True, None
+    except Exception as e:
+        print(f"[WARNING] Could not send OTP email to {email}: {e}")
+        print(f"[OTP FALLBACK] Your OTP for {email} is: {otp}")
+        return False, f"OTP email delivery failed (Provider limit/error). Your Verification OTP is: {otp}"
 
 # ─────────────────────────────────────────────────────────────
 # ROUTES
@@ -651,47 +658,73 @@ def register():
             fullname = google_info.get('fullname', '')
             email    = google_info.get('email', '')
         else:
-            fullname = request.form.get('fullname')
-            email    = request.form.get('email')
+            fullname = (request.form.get('fullname') or '').strip()
+            email    = (request.form.get('email') or '').strip()
 
-        username         = request.form.get('username')
-        contact          = request.form.get('contact')
-        city             = request.form.get('city')
-        gender           = request.form.get('gender')
+        username         = (request.form.get('username') or '').strip()
+        contact          = (request.form.get('contact') or '').strip()
+        city             = (request.form.get('city') or '').strip()
+        gender           = (request.form.get('gender') or '').strip()
+
+        existing_photo   = (request.form.get('existing_photo') or '').strip()
+        existing_id      = (request.form.get('existing_id') or '').strip()
+
         file             = request.files.get('file')        # profile photo
         id_file_obj      = request.files.get('id_file')     # ID proof
 
-        # Google users don't need a password
+        # Save profile photo if newly uploaded, else use existing_photo
+        file_path = existing_photo
+        if file and file.filename:
+            file_path = f"{int(datetime.now().timestamp())}_{file.filename}"
+            file.save(os.path.join(app.config['UPLOAD_FOLDER'], file_path))
+
+        # Save ID proof if newly uploaded, else use existing_id
+        id_file_path = existing_id
+        if id_file_obj and id_file_obj.filename:
+            id_file_path = f"{int(datetime.now().timestamp())}_{id_file_obj.filename}"
+            id_file_obj.save(os.path.join(app.config['UPLOAD_FOLDER'], id_file_path))
+
         if is_google:
             password = None
             confirm_password = None
-            required_fields = [fullname, username, email, contact, city, gender, file, id_file_obj]
+            required_fields = [fullname, username, email, contact, city, gender, file_path, id_file_path]
         else:
-            password         = request.form.get('password')
-            confirm_password = request.form.get('confirm_password')
+            password         = request.form.get('password') or ''
+            confirm_password = request.form.get('confirm_password') or ''
             required_fields = [fullname, username, email, contact, city,
-                               password, confirm_password, gender, file, id_file_obj]
+                               password, confirm_password, gender, file_path, id_file_path]
+
+        form_data = {
+            "fullname":         fullname,
+            "username":         username,
+            "email":            email,
+            "contact":          contact,
+            "city":             city,
+            "gender":           gender,
+            "password":         password,
+            "confirm_password": confirm_password,
+            "existing_photo":   file_path,
+            "existing_id":      id_file_path
+        }
 
         if not all(required_fields):
             return render_template('register.html', error="Please fill in all fields including photo and ID proof",
-                                   google_info=google_info)
+                                   google_info=google_info, form_data=form_data)
+
         if not is_google and password != confirm_password:
             return render_template('register.html', error="Passwords do not match",
-                                   google_info=google_info)
-
-        # Save profile photo
-        file_path = file.filename
-        file.save(os.path.join(app.config['UPLOAD_FOLDER'], file_path))
-
-        # Save ID proof
-        id_file_path = id_file_obj.filename
-        id_file_obj.save(os.path.join(app.config['UPLOAD_FOLDER'], id_file_path))
+                                   google_info=google_info, form_data=form_data)
 
         db, cursor = get_db()
-        cursor.execute("SELECT * FROM userdata WHERE username=%s OR email=%s", (username, email))
+        cursor.execute("SELECT * FROM userdata WHERE username=%s", (username,))
         if cursor.fetchone():
-            return render_template("register.html", error="Username or email already exists",
-                                   google_info=google_info)
+            return render_template("register.html", error="Username already exists. Please choose a different username.",
+                                   google_info=google_info, form_data=form_data)
+
+        cursor.execute("SELECT * FROM userdata WHERE email=%s", (email,))
+        if cursor.fetchone():
+            return render_template("register.html", error="Email address is already registered. Please use a different email or log in.",
+                                   google_info=google_info, form_data=form_data)
 
         session['register_data'] = {
             "fullname":     fullname,
@@ -708,8 +741,8 @@ def register():
         otp = generate_otp()
         session['otp']      = otp
         session['otp_type'] = "register"
-        send_otp_email(email, otp)
-        return render_template("otp.html")
+        success, notice = send_otp_email(email, otp)
+        return render_template("otp.html", notice=notice)
     return render_template('register.html', google_info=google_info)
 
 # ── Verify OTP ────────────────────────────────────────────────
@@ -769,8 +802,8 @@ def forgot_password():
             return render_template("forgot-password.html", error="Email not found")
         otp = generate_otp()
         session['otp'] = otp; session['otp_type'] = "reset"; session['reset_email'] = email
-        send_otp_email(email, otp)
-        return render_template("otp.html")
+        success, notice = send_otp_email(email, otp)
+        return render_template("otp.html", notice=notice)
     return render_template("forgot-password.html")
 
 @app.route('/reset-password', methods=['GET', 'POST'])
