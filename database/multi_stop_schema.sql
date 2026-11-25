@@ -33,4 +33,5 @@ ALTER TABLE bookings
     ADD COLUMN pickup_name VARCHAR(255) NULL,
     ADD COLUMN drop_name VARCHAR(255) NULL,
     ADD COLUMN segment_distance_km DECIMAL(10,2) NULL,
-    ADD COLUMN booked_price DECIMAL(10,2) NULL;
+    ADD COLUMN booked_price DECIMAL(10,2) NULL,
+    ADD COLUMN seat_count INT UNSIGNED NOT NULL DEFAULT 1;

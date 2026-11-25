@@ -20,7 +20,7 @@
                 
                 <div style="text-align: center; margin-bottom: var(--space-lg);">
                     <h2>Email Verification</h2>
-                    <p>Enter the 6-digit OTP sent to your email.</p>
+                    <p>Enter the 6-digit code sent to your email. It expires in 10 minutes.</p>
                 </div>
 
                 {% if error %}
@@ -30,16 +30,10 @@
                 </div>
                 {% endif %}
 
-                {% if notice %}
-                <div class="alert alert-warning" style="background: rgba(245, 158, 11, 0.15); border: 1px solid rgba(245, 158, 11, 0.4); color: #f59e0b; padding: 12px 16px; border-radius: 8px; margin-bottom: 15px; font-size: 0.9rem; text-align: center; line-height: 1.4;">
-                    <i class="fa-solid fa-circle-info" style="margin-right: 6px;"></i>
-                    {{ notice }}
-                </div>
-                {% endif %}
                 
                 <form action="/verify-otp" method="post"> 
                     <div class="form-group" style="text-align: center;">
-                        <input type="text" name="otp" class="otp-input" placeholder="------" style="width: 250px; letter-spacing: 10px;" required maxlength="6" autofocus>
+                        <input type="text" name="otp" class="otp-input" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" placeholder="------" style="width: 250px; letter-spacing: 10px;" required maxlength="6" autofocus>
                     </div>
 
                     <button type="submit" class="btn btn-primary btn-block">

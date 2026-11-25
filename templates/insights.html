@@ -103,19 +103,22 @@
                             <span><i class="fa-solid fa-car"></i> {{ b['vehicle'] }}</span>
                             <span><i class="fa-solid fa-user-astronaut"></i> @{{ b['driver_username'] }}</span>
                             <span><i class="fa-solid fa-road"></i> {{ b['booked_distance_km'] }} km</span>
+                            <span>{{ b['status'] if b['status'] != 'Booked' else b['trip_status']|replace('_', ' ')|capitalize }}</span>
                         </div>
                     </div>
                     <div class="card-actions">
-                        <div class="price-tag">&#8377;{{ "%.2f"|format(b['booked_price']|float) }}</div>
+                        <div class="price-tag">&#8377;{{ "%.2f"|format(b['booked_price']|float) }} <small>· {{ b['seat_count'] }} seat{{ 's' if b['seat_count'] != 1 else '' }}</small></div>
                         <a href="/track/{{ b['ride_id'] }}" class="btn-track">
-                            <i class="fa-solid fa-location-crosshairs"></i> Track
+                            <i class="fa-solid fa-location-crosshairs"></i> {{ 'Track' if b['status'] == 'Booked' and b['trip_status'] in ('scheduled', 'in_progress') else 'Details' }}
                         </a>
+                        {% if b['can_unbook'] %}
                         <button class="btn-danger btn-unbook"
                             data-booking-id="{{ b['booking_id'] }}"
                             data-from="{{ b['booking_from'] }}"
                             data-to="{{ b['booking_to'] }}">
                             <i class="fa-solid fa-xmark"></i> Unbook
                         </button>
+                        {% endif %}
                     </div>
                 </div>
                 {% endfor %}
@@ -147,15 +150,20 @@
                             <span><i class="fa-regular fa-calendar"></i> {{ r['date'] }}</span>
                             <span><i class="fa-regular fa-clock"></i> {{ r['time'] }}</span>
                             <span><i class="fa-solid fa-car"></i> {{ r['vehicle'] }}</span>
+                            <span>{{ r['trip_status']|replace('_', ' ')|capitalize }}</span>
                             <span class="seats-badge"><i class="fa-solid fa-chair"></i> {{ r['seats'] }} seats left</span>
-                            <span class="passenger-badge"><i class="fa-solid fa-users"></i> {{ r['passenger_count'] }} booked</span>
+                            <span class="passenger-badge"><i class="fa-solid fa-users"></i> {{ r['passenger_count'] }} seats booked</span>
                         </div>
                     </div>
                     <div class="card-actions">
                         <div class="price-tag">₹{{ r['price_per_seat'] }}</div>
+                        <a href="{{ url_for('driver_trip', ride_id=r['id']) }}" class="btn-track">
+                            {{ 'Manage trip' if r['trip_status'] in ('scheduled', 'in_progress') else 'Trip details' }}
+                        </a>
                         <a href="/ride-passengers/{{ r['id'] }}" class="btn-passengers">
                             <i class="fa-solid fa-users"></i> Passengers
                         </a>
+                        {% if r['trip_status'] in ('scheduled', 'in_progress') %}
                         <button class="btn-danger btn-cancel"
                             data-ride-id="{{ r['id'] }}"
                             data-from="{{ r['leaving_from'] }}"
@@ -163,6 +171,7 @@
                             data-count="{{ r['passenger_count'] }}">
                             <i class="fa-solid fa-ban"></i> Cancel
                         </button>
+                        {% endif %}
                     </div>
                 </div>
                 {% endfor %}

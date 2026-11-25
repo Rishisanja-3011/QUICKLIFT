@@ -28,7 +28,8 @@ cursor.execute("""CREATE TABLE IF NOT EXISTS userdata (
     gender VARCHAR(10),
     files VARCHAR(255),
     id_file VARCHAR(255),
-    passwords VARCHAR(255)
+    passwords VARCHAR(255),
+    google_sub VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin UNIQUE
 )""")
 
 
@@ -50,6 +51,12 @@ query = """CREATE TABLE IF NOT EXISTS  rides (
     total_price DECIMAL(10,2),
     route_geojson MEDIUMTEXT,
     duration_minutes INT,
+    trip_status VARCHAR(16) NOT NULL DEFAULT 'scheduled',
+    next_stop_order INT NOT NULL DEFAULT 0,
+    at_stop BOOLEAN NOT NULL DEFAULT FALSE,
+    trip_lat DECIMAL(10,8) NULL,
+    trip_lon DECIMAL(11,8) NULL,
+    trip_position_at DATETIME NULL,
     reminder_sent TINYINT(1) NOT NULL DEFAULT 0,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 )"""
@@ -66,6 +73,7 @@ CREATE TABLE IF NOT EXISTS bookings (
     drop_name VARCHAR(255) NULL,
     segment_distance_km DECIMAL(10,2) NULL,
     booked_price DECIMAL(10,2) NULL,
+    seat_count INT UNSIGNED NOT NULL DEFAULT 1,
     status VARCHAR(50) DEFAULT 'Booked',
     booking_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (ride_id) REFERENCES rides(id) ON DELETE CASCADE
@@ -117,13 +125,21 @@ except mysql.connector.Error as err:
 
 add_column_if_missing("rides", "route_geojson MEDIUMTEXT NULL")
 add_column_if_missing("rides", "duration_minutes INT NULL")
+add_column_if_missing("rides", "trip_status VARCHAR(16) NOT NULL DEFAULT 'scheduled'")
+add_column_if_missing("rides", "next_stop_order INT NOT NULL DEFAULT 0")
+add_column_if_missing("rides", "at_stop BOOLEAN NOT NULL DEFAULT FALSE")
+add_column_if_missing("rides", "trip_lat DECIMAL(10,8) NULL")
+add_column_if_missing("rides", "trip_lon DECIMAL(11,8) NULL")
+add_column_if_missing("rides", "trip_position_at DATETIME NULL")
 add_column_if_missing("userdata", "id_file VARCHAR(255) NULL")
+add_column_if_missing("userdata", "google_sub VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin UNIQUE")
 add_column_if_missing("bookings", "pickup_stop_id INT NULL")
 add_column_if_missing("bookings", "drop_stop_id INT NULL")
 add_column_if_missing("bookings", "pickup_name VARCHAR(255) NULL")
 add_column_if_missing("bookings", "drop_name VARCHAR(255) NULL")
 add_column_if_missing("bookings", "segment_distance_km DECIMAL(10,2) NULL")
 add_column_if_missing("bookings", "booked_price DECIMAL(10,2) NULL")
+add_column_if_missing("bookings", "seat_count INT UNSIGNED NOT NULL DEFAULT 1")
 
 db.commit()
 

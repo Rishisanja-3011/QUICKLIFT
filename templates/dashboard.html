@@ -94,15 +94,15 @@
                 <div class="feed-item">
                     <div class="route-info">
                         <div class="route-title">
-                            {{ ride['leaving_from'] }} <i class="fa-solid fa-arrow-right-long"></i> {{ ride['going_to'] }}
+                            {{ ride.get('matched_pickup_name', ride['leaving_from']) }} <i class="fa-solid fa-arrow-right-long"></i> {{ ride.get('matched_drop_name', ride['going_to']) }}
                         </div>
                         <div class="route-meta">
-                            <span><i class="fa-regular fa-clock"></i> {{ ride['time'] }}</span>
+                            <span><i class="fa-regular fa-clock"></i> {{ 'Trip in progress' if ride['trip_status'] == 'in_progress' else ride['time'] }}</span>
                             <span>• {{ ride['seats'] }} Seats Available</span>
                         </div>
                     </div>
                     <div style="display: flex; align-items: center; gap: 16px;">
-                        <div class="route-price">₹{{ ride['price_per_seat'] }}</div>
+                        <div class="route-price">₹{{ "%.2f"|format(ride.get('segment_price', ride['price_per_seat'])|float) }}</div>
                         <a href="{{ url_for('reserve_page', ride_id=ride['id']) }}" class="btn btn-primary" style="padding: 8px 16px; font-size: 0.85rem;">Book</a>
                     </div>
                 </div>
@@ -117,25 +117,4 @@
         </div>
     </div>
 </body>
-<script>
-// Passive driver beacon — runs on dashboard for logged-in users
-// Sends GPS every 10 seconds silently in the background
-function sendLocationBeacon() {
-    if (!navigator.geolocation) return;
-    navigator.geolocation.getCurrentPosition(pos => {
-        fetch('/update-location', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                lat: pos.coords.latitude,
-                lon: pos.coords.longitude
-            })
-        }).catch(() => {});  // silent fail
-    }, () => {});  // silent fail if user denies
-}
-
-// Ask for permission once on page load, then keep refreshing
-sendLocationBeacon();
-setInterval(sendLocationBeacon, 10000);
-</script>
 </html>

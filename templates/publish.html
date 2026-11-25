@@ -149,7 +149,11 @@
                         <li>Confirmed rides are posted automatically.</li>
                     </ul>
                     <div style="padding: 15px; background: rgba(0,242,254,0.1); border: 1px solid rgba(0,242,254,0.2); border-radius: 12px; font-size: 0.85rem; color: #fff;">
-                        <strong>Note:</strong> Once published, your ride will appear on the Find Ride page.
+                        {% if published_ride_id %}
+                        <a class="btn btn-outline" href="{{ url_for('driver_trip', ride_id=published_ride_id) }}">Manage trip</a>
+                        {% else %}
+                        Published rides appear on Find Ride. Open the trip from Insights when you are ready to depart.
+                        {% endif %}
                     </div>
                 </div>
             </div>

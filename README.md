@@ -13,7 +13,7 @@ The project is built as a Python Flask app with MySQL for persistence and HTML/C
 - Dashboard with recent rides, ride counts, and estimated CO2 savings
 - Ride publishing with city autocomplete, route distance calculation, and automatic price calculation
 - Ride search by origin, destination, and optional travel date
-- Seat booking with automatic seat count updates
+- One reservation per account per ride, with a choice of seat count and a live total fare
 - Passenger ride cancellation and seat release
 - Driver ride cancellation with passenger email notifications
 - Live driver location sharing and passenger tracking map
@@ -31,7 +31,7 @@ The project is built as a Python Flask app with MySQL for persistence and HTML/C
 | Email | Flask-Mail with Gmail SMTP |
 | Authentication | Flask sessions, Authlib Google OAuth |
 | Scheduling | APScheduler |
-| Mapping and location | Browser Geolocation API, Leaflet, OpenStreetMap/CARTO tiles |
+| Mapping and location | Browser Geolocation API, Leaflet, OpenStreetMap tiles |
 | Route distance | OSRM public route API |
 | City search | Nominatim and Photon APIs |
 | Frontend | HTML, CSS, JavaScript, Jinja templates |
@@ -120,22 +120,25 @@ db = mysql.connector.connect(
 
 ### Email Configuration
 
-In `app.py`, update the Gmail SMTP settings:
+Set the Gmail SMTP settings in `.env`:
 
-```python
-app.config['MAIL_USERNAME'] = 'your_email@gmail.com'
-app.config['MAIL_PASSWORD'] = 'your_gmail_app_password'
+```dotenv
+MAIL_SERVER=smtp.gmail.com
+MAIL_PORT=587
+MAIL_USE_TLS=true
+MAIL_USERNAME=your_email@gmail.com
+MAIL_PASSWORD=your_gmail_app_password
 ```
 
-Use a Gmail app password, not your normal Gmail password.
+Use a Gmail app password and restart QuickLift after editing `.env`. For implicit TLS on port 465, set `MAIL_PORT=465`, `MAIL_USE_SSL=true`, and `MAIL_USE_TLS=false`. If delivery fails, check the Flask terminal for the SMTP error type and response code when available.
 
 ### Google OAuth Configuration
 
-Google login is optional. If you want to use it, create OAuth credentials in Google Cloud Console and update:
+Google login is optional. Add your Google Cloud OAuth web client credentials to `.env`:
 
-```python
-client_id='your_google_client_id'
-client_secret='your_google_client_secret'
+```dotenv
+GOOGLE_CLIENT_ID=your_google_client_id
+GOOGLE_CLIENT_SECRET=your_google_client_secret
 ```
 
 For local development, add this redirect URI to your Google OAuth client:
@@ -143,6 +146,8 @@ For local development, add this redirect URI to your Google OAuth client:
 ```text
 http://127.0.0.1:5000/auth/google/callback
 ```
+
+Existing users go to the dashboard after Google sign-in. New users complete their QuickLift profile with their Google name and email prefilled. A Google account using an email address outside Gmail or Google Workspace requires a QuickLift email code the first time it is used.
 
 ## Database Setup
 
@@ -157,26 +162,10 @@ The app expects the `quicklift` database and these main tables:
 - `userdata`
 - `rides`
 - `bookings`
-- `user_locations`
+- `ride_stops`
+- `geocode_cache`
 
-Important: `database/database.py` creates the base database, `userdata`, `rides`, and `bookings`, but the current application also expects `userdata.id_file` and the `user_locations` table. If they do not exist, run these SQL statements in MySQL:
-
-```sql
-USE quicklift;
-
-ALTER TABLE userdata
-ADD COLUMN id_file VARCHAR(255) AFTER files;
-
-CREATE TABLE IF NOT EXISTS user_locations (
-    username VARCHAR(255) PRIMARY KEY,
-    latitude DECIMAL(10, 8),
-    longitude DECIMAL(11, 8),
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        ON UPDATE CURRENT_TIMESTAMP
-);
-```
-
-If the `id_file` column already exists, MySQL may show a duplicate column error. That is safe to ignore.
+The bootstrap script also upgrades existing tables. Restart the app after updating an existing installation so it can add the trip status, progress, and GPS columns to `rides`.
 
 ## Running the Application
 
@@ -215,10 +204,11 @@ When the app starts:
 | `/publish` | GET, POST | Publishes a new ride |
 | `/find-ride` | GET, POST | Searches available rides |
 | `/reserve/<ride_id>` | GET | Shows ride reservation details |
-| `/book-ride/<ride_id>` | GET | Books a seat on a ride |
+| `/book-ride/<ride_id>` | POST | Books the selected seats in one reservation |
 | `/track/<ride_id>` | GET | Shows live driver tracking |
-| `/update-location` | POST | Saves the current user's GPS location |
-| `/get-location/<ride_id>` | GET | Returns the driver's latest location |
+| `/driver/trips/<ride_id>` | GET, POST | Driver controls for starting a trip and managing stops |
+| `/update-location` | POST | Accepts the active ride driver's GPS update and checks progress |
+| `/get-location/<ride_id>` | GET | Returns trip progress to the driver and booked passengers |
 | `/check-ride/<ride_id>` | GET | Checks if a ride still exists |
 | `/insights` | GET | Shows bookings and published rides |
 | `/unbook/<booking_id>` | POST | Cancels a passenger booking |
@@ -245,14 +235,12 @@ Rides can only be published from the current date up to 15 days ahead.
 
 ## Live Tracking
 
-QuickLift uses browser geolocation to share driver location:
+1. The driver opens **Manage trip** from Insights, checks the origin pickup list, and selects **Start trip**. Keep the driver page open and grant browser location permission.
+2. A started trip offers seats from the remaining pickup points. When GPS reaches a stop, the driver sees the pickups and drop-offs there. Passing a stop closes it for booking, including when passengers had a reservation there. Use **GPS fallback** for manual arrival or departure if needed.
+3. Drop-offs release seats for the rest of the route. The passenger map shows the driver, the booked pickup point, and an approximate time based on the remaining route and its planned duration.
+4. The trip completes at the destination and stays in ride history. Confirmed passengers can follow the trip while their booking is active.
 
-- The dashboard sends a passive location beacon every 10 seconds.
-- The tracking page updates the driver marker every 5 seconds.
-- Passengers can open the driver's latest location in Google Maps.
-- Location sharing requires browser permission.
-
-For production deployments, geolocation works best over HTTPS. Some browsers block or restrict location permissions on insecure origins.
+The location state is stored for the ride. Serve the app over HTTPS when using browser geolocation outside localhost.
 
 ## Email Notifications
 
@@ -309,19 +297,9 @@ Add the missing column:
 ALTER TABLE userdata ADD COLUMN id_file VARCHAR(255) AFTER files;
 ```
 
-### Live tracking fails with `user_locations` errors
+### An older ride cannot start GPS tracking
 
-Create the missing table:
-
-```sql
-CREATE TABLE IF NOT EXISTS user_locations (
-    username VARCHAR(255) PRIMARY KEY,
-    latitude DECIMAL(10, 8),
-    longitude DECIMAL(11, 8),
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        ON UPDATE CURRENT_TIMESTAMP
-);
-```
+Publish the route again if it was saved before QuickLift stored GPS pickup points.
 
 ### OTP email is not sent
 

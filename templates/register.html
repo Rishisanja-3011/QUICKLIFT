@@ -63,18 +63,22 @@
         <div class="split-right">
             <div class="auth-form-wrapper glass-panel" style="max-width:600px;padding:2rem;">
                 <div style="text-align:center;margin-bottom:var(--space-lg);">
-                    <h2>Create Account</h2>
-                    <p>Enter your details to register.</p>
+                    <h2>{{ 'Complete your profile' if google_info else 'Create Account' }}</h2>
+                    {% if google_info %}
+                    <p>Choose a username and add your contact details and verification files.</p>
+                    {% endif %}
                 </div>
 
                 {% if google_info %}
                 <div class="alert" style="background:rgba(0,242,254,0.08);border:1px solid rgba(0,242,254,0.3);border-radius:10px;padding:14px 18px;margin-bottom:var(--space-md);display:flex;align-items:center;gap:12px;">
-                    <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" alt="Google" style="width:22px;height:22px;">
-                    <div>
-                        <div style="font-weight:700;font-size:0.92rem;color:#fff;">Signing up with Google</div>
-                        <div style="font-size:0.82rem;color:var(--color-text-muted);">Complete the remaining fields to finish your registration.</div>
-                    </div>
+                    <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" alt="" style="width:22px;height:22px;">
+                    <span>Signed in with Google</span>
                 </div>
+                {% elif config['GOOGLE_SIGN_IN_ENABLED'] %}
+                <a href="{{ url_for('google_login') }}" class="btn btn-outline btn-block" style="margin-bottom:var(--space-md);">
+                    <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" alt="" style="width:20px;height:20px;">
+                    Continue with Google
+                </a>
                 {% endif %}
 
                 {% if error %}
@@ -84,45 +88,43 @@
                 {% endif %}
 
                 <form action="/register" method="post" enctype="multipart/form-data">
-                    <input type="hidden" name="existing_photo" value="{{ form_data.existing_photo if form_data and form_data.existing_photo else '' }}">
-                    <input type="hidden" name="existing_id" value="{{ form_data.existing_id if form_data and form_data.existing_id else '' }}">
+                    {% if google_info %}
+                    <input type="hidden" name="google_form_token" value="{{ google_info.form_token }}">
+                    {% endif %}
 
                     <div class="form-group">
-                        <label class="form-label">Full Name</label>
-                        {% if google_info %}
-                        <input type="text" name="fullname" class="form-control" value="{{ google_info.fullname }}" readonly
-                               style="opacity:0.7;cursor:not-allowed;" title="Pre-filled from Google">
-                        {% else %}
-                        <input type="text" name="fullname" class="form-control" value="{{ form_data.fullname if form_data and form_data.fullname else '' }}" required>
-                        {% endif %}
+                        <label class="form-label" for="fullname">Full Name</label>
+                        <input type="text" id="fullname" name="fullname" class="form-control"
+                               value="{{ form_data.fullname if form_data else (google_info.fullname if google_info else '') }}"
+                               autocomplete="name" maxlength="100" required>
                     </div>
 
                     <div class="form-grid">
                         <div class="form-group">
                             <label class="form-label">Username</label>
-                            <input type="text" name="username" class="form-control" value="{{ form_data.username if form_data and form_data.username else '' }}" required
+                            <input type="text" name="username" class="form-control" value="{{ form_data.username if form_data and form_data.username else '' }}" autocomplete="username" maxlength="50" required
                                    placeholder="Choose a unique username">
                         </div>
                         <div class="form-group">
                             <label class="form-label">Contact Number</label>
-                            <input type="text" name="contact" class="form-control" value="{{ form_data.contact if form_data and form_data.contact else '' }}" required>
+                            <input type="tel" name="contact" class="form-control" value="{{ form_data.contact if form_data and form_data.contact else '' }}" autocomplete="tel" maxlength="20" required>
                         </div>
                     </div>
 
                     <div class="form-group">
-                        <label class="form-label">Email Address</label>
+                        <label class="form-label" for="email">Email Address</label>
                         {% if google_info %}
-                        <input type="email" name="email" class="form-control" value="{{ google_info.email }}" readonly
+                        <input type="email" id="email" name="email" class="form-control" value="{{ google_info.email }}" readonly
                                style="opacity:0.7;cursor:not-allowed;" title="Pre-filled from Google">
                         {% else %}
-                        <input type="email" name="email" class="form-control" value="{{ form_data.email if form_data and form_data.email else '' }}" required>
+                        <input type="email" id="email" name="email" class="form-control" value="{{ form_data.email if form_data and form_data.email else '' }}" maxlength="100" autocomplete="email" required>
                         {% endif %}
                     </div>
 
                     <div class="form-grid">
                         <div class="form-group">
                             <label class="form-label">City</label>
-                            <input type="text" name="city" class="form-control" value="{{ form_data.city if form_data and form_data.city else '' }}" required>
+                            <input type="text" name="city" class="form-control" value="{{ form_data.city if form_data and form_data.city else '' }}" autocomplete="address-level2" maxlength="50" required>
                         </div>
                         <div class="form-group">
                             <label class="form-label">Gender</label>
@@ -189,7 +191,12 @@
                 </form>
 
                 <div style="margin-top:var(--space-lg);text-align:center;font-size:0.95rem;color:var(--color-text-secondary);">
+                    {% if google_info %}
+                    <a href="{{ url_for('google_login') }}">Use a different Google account</a>
+                    &nbsp;·&nbsp; <a href="{{ url_for('login') }}">Back to login</a>
+                    {% else %}
                     Already have an account? <a href="{{ url_for('login') }}" style="font-weight:700;">Login Here</a>
+                    {% endif %}
                 </div>
             </div>
         </div>

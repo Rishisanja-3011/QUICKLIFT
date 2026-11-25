@@ -75,20 +75,18 @@
                 <div class="feed-item" style="padding: 24px;">
                     <div class="route-info">
                         <div style="font-size: 1.2rem; font-weight: 700; color: #fff; margin-bottom: 8px;">
-                            <i class="far fa-clock" style="color: var(--color-primary); margin-right: 8px;"></i> {{ ride['time'] }}
+                            <i class="far fa-clock" style="color: var(--color-primary); margin-right: 8px;"></i>
+                            {% if ride['trip_status'] == 'in_progress' %}
+                                {{ 'At pickup now' if ride['at_stop'] and ride['matched_pickup_order'] == ride['next_stop_order'] else 'Pickup ahead · Trip in progress' }}
+                            {% else %}
+                                {{ ride['date'] }} · {{ ride['time'] }}
+                            {% endif %}
                         </div>
                         <div style="font-size: 1.4rem; font-weight: 800; display: flex; align-items: center; gap: 15px; margin-bottom: 12px; flex-wrap:wrap;">
-                            {{ ride['leaving_from'] }}
+                            {{ ride.get('matched_pickup_name', ride['leaving_from']) }}
                             <i class="fa-solid fa-arrow-right-long" style="color: var(--color-text-muted);"></i>
-                            {{ ride['going_to'] }}
+                            {{ ride.get('matched_drop_name', ride['going_to']) }}
                         </div>
-
-                        {% if ride.get('matched_pickup_name') and ride.get('matched_drop_name') %}
-                        <div class="segment-pill">
-                            <i class="fa-solid fa-location-dot"></i>
-                            {{ ride['matched_pickup_name'] }} &rarr; {{ ride['matched_drop_name'] }}
-                        </div>
-                        {% endif %}
 
                         {% if ride.get('stops') %}
                         <div class="mini-stops">

@@ -65,6 +65,9 @@
                 </div>
 
                 <div id="alertMessage" class="alert" style="display:none;"></div>
+                {% for category, message in get_flashed_messages(with_categories=true) %}
+                <div class="alert alert-{{ 'success' if category == 'success' else 'error' }}" role="status">{{ message }}</div>
+                {% endfor %}
                 {% if error %}
                 <div class="alert alert-error">
                     <i class="fa-solid fa-triangle-exclamation"></i>
@@ -92,14 +95,16 @@
                     </button>
                 </form>
 
+                {% if config['GOOGLE_SIGN_IN_ENABLED'] %}
                 <div style="text-align: center; margin: 20px 0; color: var(--color-text-muted); font-size: 0.85rem; font-weight: 600; text-transform: uppercase;">
                     <span>OR</span>
                 </div>
 
                 <a href="{{ url_for('google_login') }}" class="btn btn-outline btn-block" style="background: rgba(255,255,255,0.05);">
-                    <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" alt="Google" style="width: 20px; height: 20px;">
+                    <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" alt="" style="width: 20px; height: 20px;">
                     Continue with Google
                 </a>
+                {% endif %}
 
                 <div style="margin-top: var(--space-lg); text-align: center; font-size: 0.95rem; color: var(--color-text-secondary);">
                     Don't have an account? <a href="{{ url_for('register') }}" style="font-weight: 700;">Register Here</a>

@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Manage Trip · QuickLift</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <style>
+        .trip-page { max-width: 760px; }
+        .trip-manifest { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 20px; margin: 22px 0; }
+        .trip-manifest section { padding: 16px; border: 1px solid var(--color-glass-border); border-radius: 12px; }
+        .trip-manifest ul { padding-left: 20px; margin-bottom: 0; }
+        .trip-actions { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+        .trip-note { color: var(--color-text-secondary); }
+        [hidden] { display: none !important; }
+    </style>
+</head>
+<body>
+    <main class="app-container container trip-page">
+        <a href="{{ url_for('insights') }}">← Back to Insights</a>
+        <h1 style="margin-top:18px;">{{ ride['leaving_from'] }} → {{ ride['going_to'] }}</h1>
+        {% for message in get_flashed_messages() %}
+        <p class="alert alert-error" role="alert">{{ message }}</p>
+        {% endfor %}
+        <div class="glass-panel">
+            <p id="tripStatus" role="status"></p>
+            <h2 id="stopName"></h2>
+            <p id="gpsStatus" class="trip-note"></p>
+            <p id="availableSeats" class="trip-note"></p>
+            <div id="manifest" class="trip-manifest">
+                <section><h3>Pickups</h3><ul id="pickups"></ul></section>
+                <section><h3>Drop-offs</h3><ul id="dropoffs"></ul></section>
+            </div>
+            <form method="post" class="trip-actions">
+                <input type="hidden" name="form_token" value="{{ session['trip_form_token'] }}">
+                <input type="hidden" name="stop_id" id="stopId">
+                <input type="hidden" name="expected_pickups" id="expectedPickups">
+                <button type="submit" name="action" value="start" id="start" class="btn btn-primary" hidden>Start trip</button>
+                <a id="directions" class="btn btn-outline" target="_blank" rel="noopener noreferrer" hidden>Directions to stop</a>
+                <details id="manualControls" hidden>
+                    <summary>GPS fallback</summary>
+                    <button type="submit" name="action" value="arrive" id="arrive" class="btn btn-outline" hidden>Confirm arrival</button>
+                    <button type="submit" name="action" value="depart" id="depart" class="btn btn-outline" hidden>Depart stop</button>
+                </details>
+            </form>
+            <p id="tripHint" class="trip-note" style="margin-top:14px;"></p>
+        </div>
+    </main>
+    <script>
+        let trip = {{ trip | tojson }};
+        const rideId = {{ ride['id'] | tojson }};
+        const byId = id => document.getElementById(id);
+        let requestPending = false;
+
+        function renderList(target, rows, empty) {
+            const items = (rows.length ? rows : [{passenger:empty}]).map(row => {
+                const item = document.createElement('li');
+                item.textContent = row.seat_count ? row.passenger + ' · ' + row.seat_count + (row.seat_count === 1 ? ' seat' : ' seats') : row.passenger;
+                return item;
+            });
+            target.replaceChildren(...items);
+        }
+
+        function renderTrip() {
+            const active = trip.status === 'in_progress';
+            const scheduled = trip.status === 'scheduled';
+            byId('tripStatus').textContent = active ? (trip.at_stop ? 'At stop' : 'Trip in progress')
+                : ({scheduled:'Scheduled', completed:'Trip completed', cancelled:'Trip cancelled', expired:'Trip expired'})[trip.status];
+            byId('stopName').textContent = trip.stop_name ? (active && !trip.at_stop ? 'Next stop · ' : '') + trip.stop_name : '';
+            byId('availableSeats').textContent = active || scheduled ? trip.seats + ' seats available' : '';
+            byId('manifest').hidden = !(active || scheduled) || !trip.stop_id;
+            renderList(byId('pickups'), trip.pickups, 'No pickups booked');
+            renderList(byId('dropoffs'), trip.dropoffs, 'No drop-offs booked');
+            byId('stopId').value = trip.stop_id || '';
+            byId('expectedPickups').value = trip.pickups.map(row => row.id).join(',');
+            byId('start').hidden = !(scheduled && trip.can_start && trip.stop_id && !trip.is_destination);
+            byId('manualControls').hidden = !active || !trip.stop_id;
+            byId('arrive').hidden = !active || !trip.stop_id || trip.at_stop;
+            byId('depart').hidden = !active || !trip.at_stop;
+            byId('directions').hidden = !trip.stop_coordinates || !(active || scheduled);
+            if (trip.stop_coordinates) {
+                byId('directions').href = 'https://www.google.com/maps/dir/?api=1&destination=' + trip.stop_coordinates.join(',');
+            }
+            byId('tripHint').textContent = scheduled
+                ? (!trip.stop_id || trip.is_destination ? 'Publish this route again to get GPS pickup points.' :
+                    trip.can_start ? 'Check your origin pickups before starting the trip.' : 'You can start on the scheduled date.')
+                : active ? 'Keep this page open to share GPS. Arrival and departure update automatically.' : '';
+        }
+
+        async function readTripState() {
+            const response = await fetch({{ url_for('driver_trip_status', ride_id=ride['id']) | tojson }}, {cache:'no-store'});
+            if (response.ok) {
+                trip = await response.json();
+                renderTrip();
+            }
+        }
+
+        async function refreshTrip() {
+            if (!['scheduled', 'in_progress'].includes(trip.status) || requestPending) return;
+            if (trip.status === 'scheduled' || !navigator.geolocation) {
+                if (trip.status === 'in_progress') byId('gpsStatus').textContent = 'GPS unavailable. Confirm arrival manually.';
+                await readTripState();
+                return;
+            }
+            requestPending = true;
+            navigator.geolocation.getCurrentPosition(async ({coords}) => {
+                try {
+                    const response = await fetch({{ url_for('update_location') | tojson }}, {
+                        method: 'POST',
+                        headers: {'Content-Type':'application/json'},
+                        body: JSON.stringify({ride_id:rideId, lat:coords.latitude, lon:coords.longitude, accuracy:coords.accuracy}),
+                    });
+                    const data = await response.json();
+                    if (response.ok) {
+                        trip = data;
+                        renderTrip();
+                        byId('gpsStatus').textContent = trip.status === 'in_progress' ? 'Location sharing is on' : '';
+                    } else {
+                        byId('gpsStatus').textContent = data.error;
+                        await readTripState();
+                    }
+                } catch {
+                    byId('gpsStatus').textContent = 'Could not send location. Retrying…';
+                } finally {
+                    requestPending = false;
+                }
+            }, () => {
+                requestPending = false;
+                byId('gpsStatus').textContent = 'GPS unavailable. Confirm arrival manually.';
+                readTripState().catch(() => {});
+            }, {enableHighAccuracy:true, maximumAge:2500, timeout:9000});
+        }
+
+        renderTrip();
+        if (trip.status === 'in_progress') byId('gpsStatus').textContent = 'Waiting for GPS…';
+        refreshTrip().catch(() => {});
+        setInterval(() => refreshTrip().catch(() => {}), 5000);
+    </script>
+</body>
+</html>

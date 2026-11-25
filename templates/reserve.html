@@ -47,6 +47,9 @@
 
         <div class="booking-layout">
             <div class="glass-panel">
+                {% for message in get_flashed_messages() %}
+                <div class="alert alert-error" role="alert">{{ message }}</div>
+                {% endfor %}
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:22px;">
                     <div>
                         <h2 style="margin:0;color:#fff;">Reservation Summary</h2>
@@ -81,11 +84,16 @@
                                 {% for stop in stops %}
                                 <option value="{{ stop['id'] }}"
                                         data-distance="{{ stop['distance_from_start'] }}"
+                                        data-order="{{ stop['stop_order'] }}"
+                                        data-lat="{{ stop['latitude'] if stop['latitude'] is not none else '' }}"
+                                        data-lon="{{ stop['longitude'] if stop['longitude'] is not none else '' }}"
+                                        {% if loop.last %}disabled{% endif %}
                                         {% if stop['id'] == selected_pickup_id %}selected{% endif %}>
                                     {{ stop['stop_name'] }}
                                 </option>
                                 {% endfor %}
                             </select>
+                            <a id="pickupMap" target="_blank" rel="noopener noreferrer" hidden>View pickup point</a>
                         </div>
                         <div class="form-group">
                             <label class="form-label">Drop Point</label>
@@ -93,6 +101,7 @@
                                 {% for stop in stops %}
                                 <option value="{{ stop['id'] }}"
                                         data-distance="{{ stop['distance_from_start'] }}"
+                                        data-order="{{ stop['stop_order'] }}"
                                         {% if stop['id'] == selected_drop_id %}selected{% endif %}>
                                     {{ stop['stop_name'] }}
                                 </option>
@@ -106,13 +115,22 @@
                     </div>
                     {% endif %}
 
+                    {% if ride['seats'] > 0 %}
+                    <div class="form-group" style="margin-top:18px;">
+                        <label class="form-label" for="seatCount">Number of people (including you)</label>
+                        <input id="seatCount" name="seat_count" type="number" class="form-control"
+                               min="1" max="{{ ride['seats'] }}" step="1" value="1" required>
+                    </div>
+                    {% endif %}
+
                     <div class="fare-box">
-                        <div class="fare-label">Payable Amount</div>
-                        <div class="fare-value">&#8377;<span id="fareAmount">{{ "%.2f"|format(segment_price|float) }}</span></div>
+                        <div class="fare-label">Total Fare</div>
+                        <div class="fare-value" aria-live="polite">&#8377;<span id="fareAmount">{{ "%.2f"|format(segment_price|float) }}</span></div>
+                        <div class="fare-distance">&#8377;<span id="seatFare">{{ "%.2f"|format(segment_price|float) }}</span> per seat</div>
                         <div class="fare-distance"><span id="fareDistance">{{ selected_segment['segment_distance_km'] if selected_segment else ride['distance_km'] }}</span> km selected</div>
                     </div>
 
-                    <button type="submit" id="confirmBtn" class="btn btn-primary btn-block" style="padding:18px;font-size:1.05rem;margin-top:22px;">
+                    <button type="submit" id="confirmBtn" class="btn btn-primary btn-block" style="padding:18px;font-size:1.05rem;margin-top:22px;" {% if ride['seats'] <= 0 %}disabled{% endif %}>
                         <i class="fa-solid fa-check"></i> Confirm Booking
                     </button>
                 </form>
@@ -157,26 +175,22 @@
 
     <script>
         const totalDistance = Number("{{ ride['distance_km'] or 0 }}");
-        const fullSeatPrice = Number("{{ ride['price_per_seat'] or 0 }}");
+        const fullSeatCents = Math.round(Number("{{ ride['price_per_seat'] or ride['total_price'] or 0 }}") * 100);
         const pickupSelect = document.getElementById('pickupStop');
         const dropSelect = document.getElementById('dropStop');
         const confirmBtn = document.getElementById('confirmBtn');
         const fareAmount = document.getElementById('fareAmount');
         const fareDistance = document.getElementById('fareDistance');
-
-        function selectedDistance(select) {
-            if (!select || !select.selectedOptions.length) return 0;
-            return Number(select.selectedOptions[0].dataset.distance || 0);
-        }
+        const seatCount = document.getElementById('seatCount');
+        const seatFare = document.getElementById('seatFare');
 
         function syncDropOptions() {
             if (!pickupSelect || !dropSelect) return;
-            const pickupDistance = selectedDistance(pickupSelect);
+            const pickupOrder = Number(pickupSelect.selectedOptions[0].dataset.order);
             let hasValidSelection = false;
 
             Array.from(dropSelect.options).forEach(option => {
-                const dropDistance = Number(option.dataset.distance || 0);
-                const valid = dropDistance > pickupDistance;
+                const valid = Number(option.dataset.order) > pickupOrder;
                 option.disabled = !valid;
                 if (valid && option.selected) hasValidSelection = true;
             });
@@ -188,22 +202,33 @@
         }
 
         function updateFare() {
-            if (!pickupSelect || !dropSelect) return;
             syncDropOptions();
-            const pickupDistance = selectedDistance(pickupSelect);
-            const dropDistance = selectedDistance(dropSelect);
-            const segmentDistance = Math.max(0, dropDistance - pickupDistance);
-            const price = totalDistance > 0 ? (segmentDistance / totalDistance) * fullSeatPrice : fullSeatPrice;
-            fareAmount.textContent = price.toFixed(2);
+            let segmentDistance = totalDistance;
+            if (pickupSelect && dropSelect) {
+                const pickup = pickupSelect.selectedOptions[0].dataset;
+                const pickupMap = document.getElementById('pickupMap');
+                pickupMap.hidden = !(pickup.lat && pickup.lon);
+                if (!pickupMap.hidden) pickupMap.href = 'https://www.google.com/maps?q=' + pickup.lat + ',' + pickup.lon;
+                const pickupDistance = Number(pickup.distance);
+                const dropDistance = Number(dropSelect.selectedOptions[0].dataset.distance);
+                segmentDistance = Math.round((dropDistance - pickupDistance) * 100) / 100;
+            }
+            const priceCents = totalDistance > 0 && segmentDistance > 0
+                ? Math.round(fullSeatCents * Math.round(segmentDistance * 100) / Math.round(totalDistance * 100))
+                : fullSeatCents;
+            const validQuantity = seatCount && seatCount.validity.valid;
+            seatFare.textContent = (priceCents / 100).toFixed(2);
+            fareAmount.textContent = validQuantity ? (priceCents * seatCount.valueAsNumber / 100).toFixed(2) : '—';
             fareDistance.textContent = segmentDistance.toFixed(2);
-            confirmBtn.disabled = segmentDistance <= 0;
+            confirmBtn.disabled = !validQuantity;
         }
 
         if (pickupSelect && dropSelect) {
             pickupSelect.addEventListener('change', updateFare);
             dropSelect.addEventListener('change', updateFare);
-            updateFare();
         }
+        seatCount?.addEventListener('input', updateFare);
+        updateFare();
     </script>
 </body>
 </html>

@@ -210,7 +210,7 @@
                 </div>
 
                 <div style="display: flex; flex-direction: column; gap: 8px; align-items: flex-end;">
-                    <div style="color:#fff;font-weight:900;">&#8377;{{ "%.2f"|format(p['booked_price']|float) }}</div>
+                    <div style="color:#fff;font-weight:900;">{{ p['seat_count'] }} seat{{ 's' if p['seat_count'] != 1 else '' }} &middot; &#8377;{{ "%.2f"|format(p['booked_price']|float) }}</div>
                     <a href="tel:{{ p['phnumber'] }}" class="phone-link">
                         <i class="fa-solid fa-phone"></i> {{ p['phnumber'] }}
                     </a>
