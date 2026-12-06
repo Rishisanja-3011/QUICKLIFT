@@ -1,5 +1,21 @@
 # QuickLift
 
+The current web application runs locally with Next.js, React, TypeScript, and Express. MongoDB Atlas stores accounts, sessions, rides, and bookings. The website and API do not need a deployment.
+
+## Run the TypeScript app locally
+
+1. Install Node.js 22.18 or newer and run `npm install` from the repository root.
+2. Copy `server/.env.example` to `server/.env.local`. Set `MONGODB_URI` to your Atlas connection string and leave `MONGODB_DB=quicklift` or choose a database name. The local env file is ignored by Git. Configure the Atlas database user and permit your development machine's IP in Atlas network access.
+3. Run `npm run dev` and visit [QuickLift on localhost](http://127.0.0.1:3000). The website forwards `/api` requests to the loopback-only Express service at port 3001. The landing page and ride planner can open before Atlas is configured.
+
+The web flow includes email/password accounts, place search, route selection, optional meeting points, adjustable per-seat prices, booking, and cancellations. Leaflet displays OpenStreetMap tiles, Photon looks up city names and landmarks, and OSRM calculates driving routes. Set `PHOTON_URL` or `OSRM_URL` in the API env file to use another instance. Passengers can search by a city or its published meeting points and book the corresponding segment.
+
+The hero uses a still generated with ImageGen and a silent seven-second pan-and-zoom loop derived from it. The poster and video are in `public/images`. Reduced-motion users see the still.
+
+`npm run check` validates TypeScript and `npm run build` builds the website locally. The legacy MySQL data, email/Google sign-in flows, toll reporting, live tracking, and mobile API have not been migrated. The code below describes the legacy application retained for reference.
+
+## Legacy Flask setup
+
 QuickLift is a Flask-based peer-to-peer ride sharing web application. It lets users register with OTP verification, publish upcoming rides, search and reserve available seats, track driver location in real time, and manage ride activity from an insights dashboard.
 
 The project is built as a Python Flask app with MySQL for persistence and HTML/CSS/JavaScript templates for the user interface.
