@@ -5,6 +5,8 @@ import math
 import hmac
 import secrets
 import smtplib
+from threading import Lock
+from time import monotonic, sleep
 from decimal import Decimal, ROUND_HALF_UP
 try:
     from authlib.integrations.flask_client import OAuth
@@ -19,6 +21,7 @@ from datetime import datetime, date as dt_date, timedelta
 from apscheduler.schedulers.background import BackgroundScheduler
 import atexit
 from dotenv import load_dotenv
+from itsdangerous import BadData, URLSafeTimedSerializer
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 
@@ -35,6 +38,14 @@ app.config['MAIL_USERNAME'] = os.getenv('MAIL_USERNAME')
 app.config['MAIL_PASSWORD'] = os.getenv('MAIL_PASSWORD')
 mail = Mail(app)
 app.secret_key = os.getenv('FLASK_SECRET_KEY', "Patelbhai_here_3011")
+mobile_tokens = URLSafeTimedSerializer(
+    os.getenv('MOBILE_TOKEN_SECRET') or secrets.token_urlsafe(32), salt='quicklift-mobile-v1'
+)
+ride_plan_tokens = URLSafeTimedSerializer(
+    os.getenv('FLASK_SECRET_KEY') or secrets.token_urlsafe(32), salt='quicklift-ride-plan'
+)
+osrm_lock = Lock()
+last_osrm_request = 0.0
 
 # ── DB config ─────────────────────────────────────────────────
 DB_CONFIG = {
@@ -162,6 +173,7 @@ def ensure_multi_stop_schema():
         """)
         add_column_if_missing(schema_cursor, "rides", "route_geojson MEDIUMTEXT NULL")
         add_column_if_missing(schema_cursor, "rides", "duration_minutes INT NULL")
+        add_column_if_missing(schema_cursor, "rides", "publish_request_id CHAR(32) CHARACTER SET ascii NULL UNIQUE")
         for column in TRIP_COLUMNS:
             add_column_if_missing(schema_cursor, "rides", column)
         add_column_if_missing(schema_cursor, "bookings", "pickup_stop_id INT NULL")
@@ -204,6 +216,154 @@ def get_full_route(lat1, lon1, lat2, lon2):
     except Exception as e:
         print(f"Full route error: {e}")
         return None
+
+
+def planned_osrm_routes(points, alternatives=False):
+    global last_osrm_request
+    locations = ';'.join(f"{point['longitude']:.6f},{point['latitude']:.6f}" for point in points)
+    with osrm_lock:
+        sleep(max(0, 1.05 - (monotonic() - last_osrm_request)))
+        last_osrm_request = monotonic()
+    try:
+        response = requests.get(
+            f"https://router.project-osrm.org/route/v1/driving/{locations}",
+            params={'overview': 'full', 'geometries': 'geojson', 'annotations': 'nodes',
+                    'alternatives': 'true' if alternatives else 'false',
+                    'steps': 'true' if alternatives else 'false'},
+            headers={'User-Agent': GEOCODER_USER_AGENT}, timeout=12
+        )
+        response.raise_for_status()
+        data = response.json()
+        routes, waypoints = data['routes'], data['waypoints']
+        if len(waypoints) != len(points) or not all(
+            len(_route_coordinates(route.get('geometry'))) >= 2 for route in routes
+        ):
+            raise ValueError('Incomplete route geometry')
+        return routes, waypoints
+    except (requests.RequestException, KeyError, ValueError) as error:
+        raise ValueError('Could not calculate a driving route. Check the places and try again.') from error
+
+
+def route_tolls(routes):
+    node_lists = [
+        [leg.get('annotation', {}).get('nodes', []) for leg in route['legs']]
+        for route in routes
+    ]
+    nodes = sorted({node for legs in node_lists for leg in legs for node in leg})
+    unknown = {'status': 'unknown'}
+    if not nodes or len(nodes) > 30000:
+        return [unknown for route in routes]
+    node_ids = ','.join(map(str, nodes))
+    query = (
+        f'[out:json][timeout:8];node(id:{node_ids})->.routeNodes;'
+        '(node.routeNodes["barrier"="toll_booth"];way(bn.routeNodes)["toll"="yes"];'
+        'way(bn.routeNodes)["toll:motorcar"="yes"];);out body;'
+    )
+    try:
+        response = requests.post('https://overpass-api.de/api/interpreter', data={'data': query},
+                                 headers={'User-Agent': GEOCODER_USER_AGENT}, timeout=10)
+        response.raise_for_status()
+        data = response.json()
+        if data.get('remark'):
+            return [unknown for route in routes]
+        booths = {element['id'] for element in data['elements'] if element['type'] == 'node'}
+        toll_edges = {
+            tuple(sorted(pair))
+            for element in data['elements'] if element['type'] == 'way'
+            and element.get('tags', {}).get('toll:motorcar') != 'no'
+            for pair in zip(element['nodes'], element['nodes'][1:])
+        }
+    except (requests.RequestException, KeyError, ValueError):
+        return [unknown for route in routes]
+    results = []
+    for legs in node_lists:
+        found = any(booths.intersection(leg) or any(
+            tuple(sorted(pair)) in toll_edges for pair in zip(leg, leg[1:])
+        ) for leg in legs)
+        results.append({'status': 'detected'} if found else unknown)
+    return results
+
+
+def ride_plan_point(raw):
+    try:
+        name = ' '.join(raw['name'].split())
+        latitude, longitude = float(raw['latitude']), float(raw['longitude'])
+        if name and len(name) <= 255 and -90 <= latitude <= 90 and -180 <= longitude <= 180:
+            return {'stop_name': name, 'latitude': latitude, 'longitude': longitude}
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        pass
+    raise ValueError('Choose a valid place from the search results.')
+
+
+def ride_route_summary(route, tolls):
+    return {
+        'distance_km': round(route['distance'] / 1000, 2),
+        'duration_minutes': round(route['duration'] / 60),
+        'geometry': route['geometry'],
+        'tolls': tolls,
+    }
+
+
+def read_ride_plan(token, stage):
+    try:
+        plan = ride_plan_tokens.loads(token, max_age=3600)
+        if plan['username'] == get_username() and plan['stage'] == stage:
+            return plan
+    except (BadData, TypeError):
+        pass
+    raise ValueError('Your route preview has expired. Choose and review your route again.')
+
+
+def review_ride_route(plan, selected_stops):
+    start, end = plan['start'], plan['end']
+    route = plan['route']
+    coordinates = _route_coordinates(route['geometry'])
+    stops = [ride_plan_point(stop) for stop in selected_stops]
+    points = [start, end]
+    for stop in stops:
+        if any(haversine_km(stop['latitude'], stop['longitude'], point['latitude'], point['longitude'])
+               < 0.1 for point in points):
+            raise ValueError('Choose distinct meeting points at least 100 metres apart.')
+        points.append(stop)
+
+    if stops:
+        positioned = [
+            (route_position(coordinates, stop['latitude'], stop['longitude'])[0], stop)
+            for stop in stops
+        ]
+        # Keep the selected road through a recalculation by retaining points along it.
+        length = _geometry_distance_km(coordinates)
+        anchor_count = min(24, max(2, math.ceil(length / 12)))
+        waypoints = [(progress, point, True) for progress, point in positioned]
+        for index in range(1, anchor_count):
+            distance = length * index / anchor_count
+            if any(abs(progress - distance) < 0.5 for progress, _ in positioned):
+                continue
+            lat, lon = _point_at_distance(coordinates, distance)
+            waypoints.append((distance, {'latitude': lat, 'longitude': lon}, False))
+        waypoints.sort(key=lambda entry: entry[0])
+        waypoints = [(0, start, True), *waypoints, (length, end, True)]
+        routes, snapped = planned_osrm_routes([point for _, point, _ in waypoints])
+        if not routes or len(snapped) != len(waypoints):
+            raise ValueError('Could not drive through all selected stops. Check the meeting points.')
+        recalculated = routes[0]
+        route = ride_route_summary(recalculated, route_tolls([recalculated])[0])
+        stops = []
+        distance = 0
+        for index, (_, point, bookable) in enumerate(waypoints):
+            if index:
+                distance += recalculated['legs'][index - 1]['distance'] / 1000
+            if bookable:
+                lon, lat = snapped[index]['location']
+                if haversine_km(lat, lon, point['latitude'], point['longitude']) > 0.35:
+                    raise ValueError(f"Choose a point closer to a drivable road near {point['stop_name']}.")
+                stops.append({**point, 'latitude': lat, 'longitude': lon,
+                              'distance_from_start': round(distance, 2)})
+    else:
+        stops = [{**start, 'distance_from_start': 0}, {**end, 'distance_from_start': route['distance_km']}]
+    for order, stop in enumerate(stops):
+        stop['stop_order'] = order
+    return route, stops
 
 def _route_coordinates(route_geometry):
     if isinstance(route_geometry, str):
@@ -724,23 +884,28 @@ def login():
         if not username or not password:
             return render_template('login.html', error="All fields required")
         try:
-            db, cursor = get_db()
-            cursor.execute("SELECT * FROM userdata WHERE username=%s", (username,))
-            result = cursor.fetchone()
-            if result:
-                is_valid = False
-                if result['passwords'].startswith('scrypt:') or result['passwords'].startswith('pbkdf2:'):
-                    is_valid = check_password_hash(result['passwords'], password)
-                else:
-                    is_valid = (result['passwords'] == password)
-                
-                if is_valid:
-                    return sign_in_user(result)
+            user = authenticate_password(username, password)
+            if user:
+                return sign_in_user(user)
             return render_template('login.html', error="Invalid username or password")
         except Exception as e:
             print(f"Login Error: {e}")
             return render_template('login.html', error="Database error. Please try again.")
     return render_template('login.html')
+
+
+def authenticate_password(username, password):
+    _, cursor = get_db()
+    cursor.execute("SELECT id, username, passwords FROM userdata WHERE username=%s", (username,))
+    user = cursor.fetchone()
+    stored_password = user['passwords'] if user else None
+    if not stored_password:
+        return None
+    if stored_password.startswith(('scrypt:', 'pbkdf2:')):
+        valid = check_password_hash(stored_password, password)
+    else:
+        valid = hmac.compare_digest(stored_password.encode('utf-8'), password.encode('utf-8'))
+    return user if valid else None
 
 # ── Register ──────────────────────────────────────────────────
 def save_registration_upload(file, previous):
@@ -975,65 +1140,192 @@ def dashboard():
 def publish():
     if 'user' not in session: return redirect('/login')
     if request.method == 'POST':
+        fields = request.get_json(silent=True)
+        if not isinstance(fields, dict):
+            return jsonify(error='Review a route before publishing.'), 400
         try:
-            start_lat = float(request.form.get('start_lat'))
-            start_lon = float(request.form.get('start_lon'))
-            dest_lat  = float(request.form.get('dest_lat'))
-            dest_lon  = float(request.form.get('dest_lon'))
-        except (TypeError, ValueError):
-            flash("City lookup failed. Please select valid start and destination cities.", "error")
-            return redirect('/publish')
-        leaving_from = request.form.get('leaving_from')
-        going_to     = request.form.get('going_to')
-        date         = request.form.get('date')
-        time         = request.form.get('time')
-        seats        = int(request.form.get('seats', '1'))
-        vehicle      = request.form.get('vehicle')
-        try:
-            parsed_date = datetime.strptime(date, '%Y-%m-%d').date()
-            today = dt_date.today()
-            if parsed_date < today:
-                flash("Cannot publish rides in the past.", "error"); return redirect('/publish')
-            if parsed_date > today + timedelta(days=15):
-                flash("Cannot publish rides more than 15 days in advance.", "error"); return redirect('/publish')
-        except Exception: pass
-        route_data = get_full_route(start_lat, start_lon, dest_lat, dest_lon)
-        if route_data:
-            km = route_data["distance_km"]
-            route_geometry = route_data["geometry"]
-            route_geojson = json.dumps(route_geometry)
-            duration_minutes = route_data["duration_minutes"]
-        else:
-            km = get_road_distance(start_lat, start_lon, dest_lat, dest_lon)
-            route_geometry = {"type": "LineString", "coordinates": [[start_lon, start_lat], [dest_lon, dest_lat]]}
-            route_geojson = json.dumps(route_geometry)
-            duration_minutes = None
-        total_price    = 40 + (km * 12)
-        price_per_seat = round(total_price / max(seats, 1), 2)
-        user_name  = get_username()
-        db, cursor = get_db()
-        try:
-            cursor.execute(
-                """INSERT INTO rides (username, leaving_from, going_to, date, time, seats,
-                   vehicle, distance_km, price_per_seat, total_price, route_geojson, duration_minutes)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (user_name, leaving_from, going_to, date, time, seats, vehicle, km,
-                 price_per_seat, round(total_price, 2), route_geojson, duration_minutes)
-            )
-            ride_id = cursor.lastrowid
-            stops = _build_ride_stops(leaving_from, going_to, start_lat, start_lon,
-                                      dest_lat, dest_lon, km, route_geometry if route_data else None)
-            save_stops_to_db(ride_id, stops)
-            db.commit()
-            flash(f"Ride published successfully with {len(stops)} route stops!", "success")
-        except Exception as e:
-            db.rollback()
-            print("INSERT FAILED:", e)
-            flash("Ride could not be published. Please try again.", "error")
-            ride_id = None
-        return render_template('publish.html', user=session['user'], published_ride_id=ride_id,
-                               calculated_km=km, total_price=round(total_price, 2), price_per_seat=price_per_seat)
+            plan = read_ride_plan(fields.get('plan_token'), 'review')
+            ride = publish_ride(get_username(), fields, plan=plan)
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+        except Exception:
+            app.logger.exception('Ride publication failed')
+            return jsonify(error='Ride could not be published. Please try again.'), 500
+        return jsonify(ride=ride, manage_url=url_for('driver_trip', ride_id=ride['id'])), 201
     return render_template('publish.html', user=session['user'])
+
+
+@app.post('/publish/routes')
+def publish_route_options():
+    if not get_username():
+        return jsonify(error='Sign in again to continue.'), 401
+    fields = request.get_json(silent=True)
+    if not isinstance(fields, dict):
+        return jsonify(error='Choose a departure and destination.'), 400
+    try:
+        start, end = (ride_plan_point(fields.get(key)) for key in ('start', 'end'))
+        if haversine_km(start['latitude'], start['longitude'], end['latitude'], end['longitude']) < 0.1:
+            raise ValueError('Choose different departure and destination points.')
+        routes, snapped = planned_osrm_routes([start, end], alternatives=True)
+        if not routes:
+            raise ValueError('No driving route was found between these places.')
+        for point, waypoint in zip((start, end), snapped):
+            lon, lat = waypoint['location']
+            if haversine_km(lat, lon, point['latitude'], point['longitude']) > 0.35:
+                raise ValueError(f"Choose a point closer to a drivable road near {point['stop_name']}.")
+            point.update(latitude=lat, longitude=lon)
+        routes = routes[:3]
+        choices = []
+        for raw, tolls in zip(routes, route_tolls(routes)):
+            summary = ride_route_summary(raw, tolls)
+            roads = {}
+            for leg in raw['legs']:
+                for step in leg.get('steps', []):
+                    label = step.get('ref') or step.get('name')
+                    if label:
+                        roads[label] = roads.get(label, 0) + step['distance']
+            via = sorted(roads, key=roads.get, reverse=True)[:2]
+            token = ride_plan_tokens.dumps({
+                'username': get_username(), 'stage': 'route', 'route': summary, 'start': start, 'end': end,
+            })
+            choices.append({**summary, 'via': via, 'token': token})
+        return jsonify(routes=choices)
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+
+
+@app.post('/publish/stop-suggestions')
+def publish_stop_suggestions():
+    if not get_username():
+        return jsonify(error='Sign in again to continue.'), 401
+    fields = request.get_json(silent=True)
+    if not isinstance(fields, dict):
+        return jsonify(error='Choose a route first.'), 400
+    try:
+        plan = read_ride_plan(fields.get('token'), 'route')
+        excluded = {_stop_key(plan[key]['stop_name']) for key in ('start', 'end')}
+        stops = [
+            {'name': stop['stop_name'], 'latitude': stop['latitude'], 'longitude': stop['longitude']}
+            for stop in extract_stops(plan['route']['geometry'])
+            if _stop_key(stop['stop_name']) not in excluded
+        ]
+        return jsonify(stops=stops)
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+
+
+@app.post('/publish/review-route')
+def publish_review_route():
+    if not get_username():
+        return jsonify(error='Sign in again to continue.'), 401
+    fields = request.get_json(silent=True)
+    if not isinstance(fields, dict):
+        return jsonify(error='Choose a route first.'), 400
+    selected_stops = fields.get('stops')
+    if not isinstance(selected_stops, list) or len(selected_stops) > 12:
+        return jsonify(error='Choose up to 12 intermediate stops.'), 400
+    try:
+        plan = read_ride_plan(fields.get('token'), 'route')
+        route, stops = review_ride_route(plan, selected_stops)
+        token = ride_plan_tokens.dumps({
+            'username': get_username(), 'stage': 'review', 'route': route, 'stops': stops,
+            'request_id': secrets.token_hex(16),
+        })
+        seat_prices = {seats: ride_fares(route['distance_km'], seats)[1] for seats in range(1, 5)}
+        return jsonify(route=route, stops=stops, token=token, seat_prices=seat_prices)
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+
+
+def ride_fares(km, seats):
+    total = 40 + km * 12
+    return round(total, 2), round(total / seats, 2)
+
+
+def publish_ride(username, fields, plan=None):
+    if plan:
+        start, end = plan['stops'][0], plan['stops'][-1]
+        fields = {**fields, 'leaving_from': start['stop_name'], 'going_to': end['stop_name'],
+                  'start_lat': start['latitude'], 'start_lon': start['longitude'],
+                  'dest_lat': end['latitude'], 'dest_lon': end['longitude']}
+    names = [fields.get(key) for key in ('leaving_from', 'going_to', 'vehicle')]
+    if any(not isinstance(value, str) or not value.strip() for value in names):
+        raise ValueError('Choose a start city, destination city, and vehicle.')
+    leaving_from, going_to, vehicle = (value.strip() for value in names)
+    if len(leaving_from) > 255 or len(going_to) > 255 or len(vehicle) > 100:
+        raise ValueError('A city or vehicle name is too long.')
+    try:
+        start_lat, start_lon, dest_lat, dest_lon = (
+            float(fields.get(key)) for key in ('start_lat', 'start_lon', 'dest_lat', 'dest_lon')
+        )
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError('Select valid start and destination cities.') from None
+    if not (-90 <= start_lat <= 90 and -180 <= start_lon <= 180
+            and -90 <= dest_lat <= 90 and -180 <= dest_lon <= 180):
+        raise ValueError('Select valid start and destination cities.')
+    if _stop_key(leaving_from) == _stop_key(going_to) or (start_lat, start_lon) == (dest_lat, dest_lon):
+        raise ValueError('Choose two different cities.')
+    try:
+        departure = datetime.strptime(f"{fields.get('date')} {fields.get('time')}", '%Y-%m-%d %H:%M')
+    except ValueError:
+        raise ValueError('Enter the departure date and time as YYYY-MM-DD and HH:MM.') from None
+    if departure.date() < dt_date.today():
+        raise ValueError('Cannot publish rides in the past.')
+    if departure.date() > dt_date.today() + timedelta(days=15):
+        raise ValueError('Cannot publish rides more than 15 days in advance.')
+    seats = fields.get('seats', '1')
+    if str(seats) not in ('1', '2', '3', '4'):
+        raise ValueError('Select one to four seats.')
+    seats = int(seats)
+
+    route_data = plan['route'] if plan else get_full_route(start_lat, start_lon, dest_lat, dest_lon)
+    if route_data:
+        km = route_data['distance_km']
+        geometry = route_data['geometry']
+        duration = route_data['duration_minutes']
+    else:
+        km = get_road_distance(start_lat, start_lon, dest_lat, dest_lon)
+        geometry = {'type': 'LineString', 'coordinates': [[start_lon, start_lat], [dest_lon, dest_lat]]}
+        duration = None
+    if km <= 0:
+        raise ValueError('Could not calculate the route distance. Try again when the routing service is available.')
+    total_price, price_per_seat = ride_fares(km, seats)
+    db, cursor = get_db()
+    try:
+        stops = plan['stops'] if plan else _build_ride_stops(
+            leaving_from, going_to, start_lat, start_lon, dest_lat, dest_lon,
+            km, geometry if route_data else None
+        )
+        columns = ('username, leaving_from, going_to, date, time, seats, vehicle, '
+                   'distance_km, price_per_seat, total_price, route_geojson, duration_minutes')
+        values = (username, leaving_from, going_to, departure.date(), departure.strftime('%H:%M'), seats,
+                  vehicle, km, price_per_seat, total_price, json.dumps(geometry), duration)
+        if plan:
+            columns += ', publish_request_id'
+            values += (plan['request_id'],)
+        placeholders = ','.join(['%s'] * len(values))
+        cursor.execute(f'INSERT INTO rides ({columns}) VALUES ({placeholders})', values)
+        ride_id = cursor.lastrowid
+        save_stops_to_db(ride_id, stops)
+        db.commit()
+    except mysql.connector.IntegrityError as error:
+        db.rollback()
+        if not plan or error.errno != 1062:
+            raise
+        cursor.execute('SELECT * FROM rides WHERE publish_request_id = %s AND username = %s',
+                       (plan['request_id'], username))
+        existing = cursor.fetchone()
+        if not existing:
+            raise
+        return {'id': existing['id'], 'distance_km': float(existing['distance_km']),
+                'total_price': float(existing['total_price']), 'price_per_seat': float(existing['price_per_seat']),
+                'stop_count': len(stops)}
+    except Exception:
+        db.rollback()
+        raise
+    return {'id': ride_id, 'distance_km': km, 'total_price': total_price,
+            'price_per_seat': price_per_seat, 'stop_count': len(stops)}
+
 
 # ── Find Ride ─────────────────────────────────────────────────
 @app.route('/find-ride', methods=['GET', 'POST'])
@@ -1083,66 +1375,70 @@ def reserve_page(ride_id):
 @app.route('/book-ride/<int:ride_id>', methods=['GET', 'POST'])
 def book_ride(ride_id):
     if 'user' not in session: return redirect('/login')
-    user_name  = get_username()
     if request.method == 'GET':
         return redirect(url_for('reserve_page', ride_id=ride_id))
-
-    db, cursor = get_db()
-    cursor.execute("SELECT *, TIMESTAMP(date, time) >= NOW() AS before_departure FROM rides WHERE id = %s FOR UPDATE", (ride_id,))
-    ride = cursor.fetchone()
-    if not ride or not (ride['trip_status'] == 'in_progress' or
-                        (ride['trip_status'] == 'scheduled' and ride['before_departure'])):
-        db.rollback()
-        flash("This ride is no longer accepting bookings.", "error"); return redirect('/find-ride')
-    if ride['username'] == user_name:
-        db.rollback()
-        flash("You cannot book your own ride."); return redirect('/find-ride')
-
-    cursor.execute("SELECT id FROM bookings WHERE ride_id = %s AND passenger_username = %s LIMIT 1",
-                   (ride_id, user_name))
-    if cursor.fetchone():
-        db.rollback()
-        flash("You've already booked this ride. You can manage it below.", "error")
-        return redirect('/insights')
 
     pickup_stop_id = request.form.get('pickup_stop_id', type=int)
     drop_stop_id = request.form.get('drop_stop_id', type=int)
     seat_count = request.form.get('seat_count', type=int) if 'seat_count' in request.form else 1
-    reserve_url = url_for('reserve_page', ride_id=ride_id, pickup_stop_id=pickup_stop_id, drop_stop_id=drop_stop_id)
-    if seat_count is None or seat_count < 1 or seat_count > ride['seats']:
-        db.rollback()
-        flash(f"Select a valid number of seats. {ride['seats']} available.", "error")
-        return redirect(reserve_url)
-    ride_stops = get_ride_stops(cursor, ride_id)
-    segment = get_segment_from_stops(cursor, ride_id, pickup_stop_id, drop_stop_id)
-
-    if ride['trip_status'] == 'in_progress' and (not segment or segment['pickup_order'] < ride['next_stop_order']):
-        db.rollback()
-        flash("That pickup is no longer available. Choose a remaining stop.", "error")
-        return redirect(url_for('reserve_page', ride_id=ride_id))
-
-    if ride_stops and len(ride_stops) > 1 and (not pickup_stop_id or not drop_stop_id):
-        db.rollback()
-        flash("Please choose a pickup and drop point.", "error")
-        return redirect(reserve_url)
-
-    if pickup_stop_id or drop_stop_id:
-        if not segment:
-            db.rollback()
-            flash("Please choose a valid pickup and drop point.", "error")
-            return redirect(reserve_url)
-        pickup_name = segment["pickup_name"]
-        drop_name = segment["drop_name"]
-        segment_distance_km = segment["segment_distance_km"]
-        seat_price = calculate_segment_price(ride, segment_distance_km)
-    else:
-        pickup_name = ride["leaving_from"]
-        drop_name = ride["going_to"]
-        segment_distance_km = ride.get("distance_km")
-        seat_price = calculate_segment_price(ride, 0)
-
-    booked_price = Decimal(str(seat_price or 0)) * seat_count
     try:
+        book_seats(ride_id, get_username(), pickup_stop_id, drop_stop_id, seat_count)
+    except BookingRejected as error:
+        flash(str(error), error.category)
+        if error.target == 'reserve_page':
+            selection = {'pickup_stop_id': pickup_stop_id, 'drop_stop_id': drop_stop_id} if error.keep_selection else {}
+            return redirect(url_for(error.target, ride_id=ride_id, **selection))
+        return redirect(url_for(error.target))
+    except Exception:
+        app.logger.exception('Booking failed for ride %s', ride_id)
+        return 'Database Sync Error', 500
+    flash('Booking Successful! Track your driver below.', 'success')
+    return redirect(url_for('track_ride', ride_id=ride_id))
+
+
+class BookingRejected(Exception):
+    def __init__(self, message, target, *, status=409, category='error', keep_selection=True):
+        super().__init__(message)
+        self.target = target
+        self.status = status
+        self.category = category
+        self.keep_selection = keep_selection
+
+
+def book_seats(ride_id, username, pickup_stop_id, drop_stop_id, seat_count):
+    db, cursor = get_db()
+    try:
+        cursor.execute("SELECT *, TIMESTAMP(date, time) >= NOW() AS before_departure FROM rides WHERE id = %s FOR UPDATE", (ride_id,))
+        ride = cursor.fetchone()
+        if not ride or not (ride['trip_status'] == 'in_progress' or
+                            (ride['trip_status'] == 'scheduled' and ride['before_departure'])):
+            raise BookingRejected('This ride is no longer accepting bookings.', 'find_ride')
+        if ride['username'] == username:
+            raise BookingRejected('You cannot book your own ride.', 'find_ride', category='message')
+
+        cursor.execute("""
+            SELECT id FROM bookings WHERE ride_id = %s AND passenger_username = %s LIMIT 1
+        """, (ride_id, username))
+        if cursor.fetchone():
+            raise BookingRejected("You've already booked this ride. You can manage it below.", 'insights')
+
+        if seat_count is None or seat_count < 1 or seat_count > ride['seats']:
+            raise BookingRejected(f"Select a valid number of seats. {ride['seats']} available.", 'reserve_page')
+        ride_stops = get_ride_stops(cursor, ride_id)
+        segment = get_segment_from_stops(cursor, ride_id, pickup_stop_id, drop_stop_id)
+        if ride['trip_status'] == 'in_progress' and (not segment or segment['pickup_order'] < ride['next_stop_order']):
+            raise BookingRejected('That pickup is no longer available. Choose a remaining stop.',
+                                  'reserve_page', keep_selection=False)
+        if len(ride_stops) > 1 and (not pickup_stop_id or not drop_stop_id):
+            raise BookingRejected('Please choose a pickup and drop point.', 'reserve_page', status=400)
+        if (pickup_stop_id or drop_stop_id) and not segment:
+            raise BookingRejected('Please choose a valid pickup and drop point.', 'reserve_page', status=400)
+
+        pickup_name = segment['pickup_name'] if segment else ride['leaving_from']
+        drop_name = segment['drop_name'] if segment else ride['going_to']
+        segment_distance_km = segment['segment_distance_km'] if segment else ride.get('distance_km')
+        seat_price = calculate_segment_price(ride, segment_distance_km if segment else 0)
+        booked_price = Decimal(str(seat_price)) * seat_count
         cursor.execute("UPDATE rides SET seats = seats - %s WHERE id = %s", (seat_count, ride_id))
         cursor.execute("""
             INSERT INTO bookings
@@ -1150,16 +1446,199 @@ def book_ride(ride_id):
                  pickup_name, drop_name, segment_distance_km, booked_price, seat_count)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
         """, (
-            ride_id, user_name,
+            ride_id, username,
             segment["pickup_stop_id"] if segment else None,
             segment["drop_stop_id"] if segment else None,
             pickup_name, drop_name, segment_distance_km, booked_price, seat_count
         ))
+        booking = {
+            'id': cursor.lastrowid, 'ride_id': ride_id, 'seats': seat_count,
+            'pickup': pickup_name, 'dropoff': drop_name, 'total': f'{booked_price:.2f}',
+        }
         db.commit()
-        flash("Booking Successful! Track your driver below.", "success")
-        return redirect(f'/track/{ride_id}')
-    except Exception as e:
-        db.rollback(); print(f"Sync Error: {e}"); return "Database Sync Error", 500
+        return booking
+    except Exception:
+        db.rollback()
+        raise
+
+
+def get_mobile_username():
+    authorization = request.authorization
+    if not authorization or authorization.type != 'bearer' or not authorization.token:
+        return None
+    try:
+        user_id = mobile_tokens.loads(authorization.token, max_age=3600)
+    except BadData:
+        return None
+    db, cursor = get_db()
+    cursor.execute('SELECT username FROM userdata WHERE id = %s', (user_id,))
+    user = cursor.fetchone()
+    # End the read snapshot before a booking takes the ride lock.
+    db.rollback()
+    return user['username'] if user else None
+
+
+@app.post('/api/mobile/v1/login')
+def mobile_login():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify(error='Send a username and password.'), 400
+    username, password = body.get('username'), body.get('password')
+    if not isinstance(username, str) or not username.strip() or not isinstance(password, str) or not password:
+        return jsonify(error='Enter your username and password.'), 400
+    user = authenticate_password(username.strip(), password)
+    if not user:
+        return jsonify(error='Invalid username or password.'), 401
+    response = jsonify(token=mobile_tokens.dumps(user['id']), username=user['username'])
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+@app.get('/api/mobile/v1/rides')
+def mobile_find_rides():
+    username = get_mobile_username()
+    if not username:
+        return jsonify(error='Sign in again to continue.'), 401
+    ride_date = request.args.get('date', '').strip()
+    if ride_date:
+        try:
+            ride_date = dt_date.fromisoformat(ride_date).isoformat()
+        except ValueError:
+            return jsonify(error='Use YYYY-MM-DD for the travel date.'), 400
+    rides = find_rides_by_stops(request.args.get('from'), request.args.get('to'), ride_date,
+                                exclude_username=username)
+    return jsonify(rides=[{
+        'id': ride['id'], 'pickup': ride.get('matched_pickup_name', ride['leaving_from']),
+        'dropoff': ride.get('matched_drop_name', ride['going_to']),
+        'pickup_stop_id': ride.get('matched_pickup_stop_id'), 'drop_stop_id': ride.get('matched_drop_stop_id'),
+        'date': str(ride['date']), 'time': str(ride['time']), 'seats': ride['seats'],
+        'vehicle': ride['vehicle'], 'status': ride['trip_status'],
+        'price_per_seat': f"{(ride['segment_price'] if 'segment_price' in ride else calculate_segment_price(ride, 0)):.2f}",
+    } for ride in rides])
+
+
+@app.post('/api/mobile/v1/rides/<int:ride_id>/bookings')
+def mobile_book_ride(ride_id):
+    username = get_mobile_username()
+    if not username:
+        return jsonify(error='Sign in again to continue.'), 401
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify(error='Send the selected stops and number of seats.'), 400
+    seat_count = body.get('seat_count')
+    pickup_stop_id, drop_stop_id = body.get('pickup_stop_id'), body.get('drop_stop_id')
+    if type(seat_count) is not int or seat_count < 1:
+        return jsonify(error='Enter a valid number of seats.'), 400
+    if any(value is not None and (type(value) is not int or value < 1) for value in (pickup_stop_id, drop_stop_id)):
+        return jsonify(error='Choose valid pickup and drop-off stops.'), 400
+    try:
+        booking = book_seats(ride_id, username, pickup_stop_id, drop_stop_id, seat_count)
+    except BookingRejected as error:
+        return jsonify(error=str(error)), error.status
+    return jsonify(booking=booking), 201
+
+
+@app.get('/api/mobile/v1/cities')
+def mobile_cities():
+    if not get_mobile_username():
+        return jsonify(error='Sign in again to continue.'), 401
+    query = request.args.get('q', '').strip()
+    if not 3 <= len(query) <= 100:
+        return jsonify(error='Enter 3 to 100 characters for the city name.'), 400
+    try:
+        response = requests.get('https://photon.komoot.io/api/', params={
+            'q': query, 'limit': 6, 'bbox': '68.1,7.9,97.4,35.5',
+        }, headers={'User-Agent': GEOCODER_USER_AGENT}, timeout=6)
+        response.raise_for_status()
+        features = response.json().get('features', [])
+    except (requests.RequestException, ValueError):
+        return jsonify(error='City lookup is unavailable. Try again shortly.'), 502
+    cities = []
+    for feature in features:
+        properties = feature.get('properties', {})
+        name = properties.get('name') or properties.get('city')
+        coordinates = feature.get('geometry', {}).get('coordinates', [])
+        if not name or len(coordinates) < 2:
+            continue
+        longitude, latitude = coordinates[:2]
+        cities.append({'name': name, 'state': properties.get('state'), 'latitude': latitude, 'longitude': longitude})
+    return jsonify(cities=cities)
+
+
+@app.post('/api/mobile/v1/rides')
+def mobile_publish_ride():
+    username = get_mobile_username()
+    if not username:
+        return jsonify(error='Sign in again to continue.'), 401
+    fields = request.get_json(silent=True)
+    if not isinstance(fields, dict):
+        return jsonify(error='Send the ride details.'), 400
+    try:
+        return jsonify(ride=publish_ride(username, fields)), 201
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+
+
+@app.get('/api/mobile/v1/activity')
+def mobile_activity():
+    username = get_mobile_username()
+    if not username:
+        return jsonify(error='Sign in again to continue.'), 401
+    bookings, published = ride_activity(username)
+    return jsonify(
+        bookings=[{
+            'id': item['booking_id'], 'ride_id': item['ride_id'], 'pickup': item['booking_from'],
+            'dropoff': item['booking_to'], 'date': str(item['date']), 'time': str(item['time']),
+            'status': item['status'], 'seats': item['seat_count'], 'driver': item['driver_username'],
+            'total': f"{(item['booked_price'] or 0):.2f}", 'can_cancel': bool(item['can_unbook']),
+        } for item in bookings],
+        published=[{
+            'id': item['id'], 'from': item['leaving_from'], 'to': item['going_to'],
+            'date': str(item['date']), 'time': str(item['time']), 'status': item['trip_status'],
+            'seats': item['seats'], 'booked_seats': int(item['passenger_count']), 'vehicle': item['vehicle'],
+            'can_cancel': item['trip_status'] in ('scheduled', 'in_progress'),
+        } for item in published],
+    )
+
+
+@app.get('/api/mobile/v1/rides/<int:ride_id>/passengers')
+def mobile_ride_passengers(ride_id):
+    username = get_mobile_username()
+    if not username:
+        return jsonify(error='Sign in again to continue.'), 401
+    try:
+        _, passengers = published_ride_passengers(ride_id, username)
+    except BookingRejected as error:
+        return jsonify(error=str(error)), error.status
+    return jsonify(passengers=[{
+        'id': item['booking_id'], 'name': item['fullname'] or item['username'], 'username': item['username'],
+        'phone': item['phnumber'], 'pickup': item['pickup_name'], 'dropoff': item['drop_name'],
+        'seats': item['seat_count'], 'status': item['status'],
+    } for item in passengers])
+
+
+@app.post('/api/mobile/v1/bookings/<int:booking_id>/cancel')
+def mobile_cancel_booking(booking_id):
+    username = get_mobile_username()
+    if not username:
+        return jsonify(error='Sign in again to continue.'), 401
+    try:
+        release_booking(booking_id, username)
+    except BookingRejected as error:
+        return jsonify(error=str(error)), error.status
+    return jsonify(message='Booking cancelled. Your seats have been released.')
+
+
+@app.post('/api/mobile/v1/rides/<int:ride_id>/cancel')
+def mobile_cancel_ride(ride_id):
+    username = get_mobile_username()
+    if not username:
+        return jsonify(error='Sign in again to continue.'), 401
+    try:
+        cancel_published_ride(ride_id, username)
+    except BookingRejected as error:
+        return jsonify(error=str(error)), error.status
+    return jsonify(message='Ride cancelled.')
 
 # ── Live Location ─────────────────────────────────────────────
 STOP_ARRIVAL_KM = 0.4
@@ -1245,7 +1724,7 @@ def save_trip_state(cursor, ride):
 
 
 def owned_trip(cursor, ride_id, lock=False):
-    query = "SELECT *, (date <= CURDATE()) AS can_start FROM rides WHERE id = %s AND username = %s"
+    query = "SELECT *, (date = CURDATE()) AS can_start FROM rides WHERE id = %s AND username = %s"
     cursor.execute(query + (" FOR UPDATE" if lock else ""), (ride_id, get_username()))
     return cursor.fetchone()
 
@@ -1452,6 +1931,16 @@ def check_ride(ride_id):
 def insights():
     if 'user' not in session: return redirect('/login')
     user_name  = get_username()
+    bookings, published = ride_activity(user_name)
+    stats = {
+        'carbon_saved': round(len(bookings) * 2.15, 2),
+        'total_rides':  len(bookings) + len(published)
+    }
+    return render_template('insights.html', user=session['user'],
+                           bookings=bookings, published=published, stats=stats)
+
+
+def ride_activity(user_name):
     db, cursor = get_db()
     cursor.execute("""
         SELECT r.id as ride_id, r.leaving_from, r.going_to, r.date, r.time,
@@ -1474,92 +1963,118 @@ def insights():
         WHERE r.username = %s GROUP BY r.id ORDER BY r.date ASC
     """, (user_name,))
     published = cursor.fetchall()
-    stats = {
-        'carbon_saved': round(len(bookings) * 2.15, 2),
-        'total_rides':  len(bookings) + len(published)
-    }
-    return render_template('insights.html', user=session['user'],
-                           bookings=bookings, published=published, stats=stats)
+    return bookings, published
 
 # ── Unbook ────────────────────────────────────────────────────
 @app.route('/unbook/<int:booking_id>', methods=['POST'])
 def unbook_ride(booking_id):
     if 'user' not in session: return redirect('/login')
-    user_name  = get_username()
-    db, cursor = get_db()
-    cursor.execute("SELECT b.ride_id, b.seat_count FROM bookings b WHERE b.id = %s AND b.passenger_username = %s",
-                   (booking_id, user_name))
-    booking = cursor.fetchone()
-    if not booking:
-        flash("Booking not found or unauthorized.", "error"); return redirect('/insights')
     try:
-        cursor.execute("SELECT trip_status, next_stop_order FROM rides WHERE id = %s FOR UPDATE", (booking['ride_id'],))
+        release_booking(booking_id, get_username())
+        flash('Booking cancelled. Your seats have been released.', 'success')
+    except BookingRejected as error:
+        flash(str(error), 'error')
+    except Exception:
+        app.logger.exception('Could not cancel booking %s', booking_id)
+        flash('Something went wrong.', 'error')
+    return redirect(url_for('insights'))
+
+
+def release_booking(booking_id, username):
+    db, cursor = get_db()
+    try:
+        cursor.execute('SELECT ride_id, seat_count FROM bookings WHERE id = %s AND passenger_username = %s',
+                       (booking_id, username))
+        booking = cursor.fetchone()
+        if not booking:
+            raise BookingRejected('Booking not found or unauthorized.', 'insights', status=404)
+        cursor.execute('SELECT trip_status, next_stop_order FROM rides WHERE id = %s FOR UPDATE',
+                       (booking['ride_id'],))
         ride = cursor.fetchone()
         if not ride or ride['trip_status'] not in ('scheduled', 'in_progress'):
-            flash("This trip can no longer be unbooked.", "error")
-            return redirect('/insights')
-        cursor.execute("""
+            raise BookingRejected('This trip can no longer be unbooked.', 'insights')
+        cursor.execute('''
             DELETE b FROM bookings b LEFT JOIN ride_stops pickup ON pickup.id = b.pickup_stop_id
             WHERE b.id = %s AND b.passenger_username = %s AND b.status = 'Booked'
-            AND (%s = 'scheduled' OR pickup.stop_order >= %s)
-        """, (booking_id, user_name, ride['trip_status'], ride['next_stop_order']))
+              AND (%s = 'scheduled' OR pickup.stop_order >= %s)
+        ''', (booking_id, username, ride['trip_status'], ride['next_stop_order']))
         if cursor.rowcount != 1:
-            db.rollback()
-            flash("This booking is no longer eligible for cancellation.", "error")
-            return redirect('/insights')
-        cursor.execute("UPDATE rides SET seats = seats + %s WHERE id = %s",
+            raise BookingRejected('This booking is no longer eligible for cancellation.', 'insights')
+        cursor.execute('UPDATE rides SET seats = seats + %s WHERE id = %s',
                        (booking['seat_count'], booking['ride_id']))
         db.commit()
-        flash("Booking cancelled. Your seats have been released.", "success")
-    except Exception as e:
-        db.rollback(); print(f"Unbook error: {e}"); flash("Something went wrong.", "error")
-    return redirect('/insights')
+    except Exception:
+        db.rollback()
+        raise
+
 
 # ── Cancel Ride ───────────────────────────────────────────────
 @app.route('/cancel-ride/<int:ride_id>', methods=['POST'])
 def cancel_ride(ride_id):
     if 'user' not in session: return redirect('/login')
-    user_name  = get_username()
-    db, cursor = get_db()
-    cursor.execute("SELECT * FROM rides WHERE id = %s AND username = %s FOR UPDATE", (ride_id, user_name))
-    ride = cursor.fetchone()
-    if not ride or ride['trip_status'] not in ('scheduled', 'in_progress'):
-        flash("Ride not found or unauthorized.", "error"); return redirect('/insights')
-    cursor.execute("""
-        SELECT DISTINCT u.email, u.fullname FROM bookings b
-        JOIN userdata u ON b.passenger_username = u.username WHERE b.ride_id = %s AND b.status = 'Booked'
-    """, (ride_id,))
-    passengers = cursor.fetchall()
     try:
+        notified = cancel_published_ride(ride_id, get_username())
+        flash(f'Ride cancelled. {notified} passenger(s) notified by email.', 'success')
+    except BookingRejected as error:
+        flash(str(error), 'error')
+    except Exception:
+        app.logger.exception('Could not cancel ride %s', ride_id)
+        flash('Something went wrong.', 'error')
+    return redirect(url_for('insights'))
+
+
+def cancel_published_ride(ride_id, username):
+    db, cursor = get_db()
+    try:
+        cursor.execute("SELECT * FROM rides WHERE id = %s AND username = %s FOR UPDATE", (ride_id, username))
+        ride = cursor.fetchone()
+        if not ride or ride['trip_status'] not in ('scheduled', 'in_progress'):
+            raise BookingRejected('Ride not found or no longer eligible for cancellation.', 'insights', status=404)
+        cursor.execute("""
+            SELECT DISTINCT u.email, u.fullname FROM bookings b
+            JOIN userdata u ON b.passenger_username = u.username WHERE b.ride_id = %s AND b.status = 'Booked'
+        """, (ride_id,))
+        passengers = cursor.fetchall()
         cursor.execute("UPDATE bookings SET status = 'Cancelled' WHERE ride_id = %s AND status = 'Booked'", (ride_id,))
         cursor.execute("UPDATE rides SET trip_status = 'cancelled' WHERE id = %s", (ride_id,))
         db.commit()
-        for passenger in passengers:
-            try:
-                msg = Message(subject="⚠️ QuickLift — Your ride has been cancelled",
-                              sender=app.config['MAIL_USERNAME'], recipients=[passenger['email']])
-                msg.body = f"<----------- QuickLift ----------->\n\nHi {passenger['fullname']},\n\nYour upcoming ride has been cancelled by the driver.\n\nCANCELLED RIDE:\n  From  : {ride['leaving_from']}\n  To    : {ride['going_to']}\n  Date  : {ride['date']} at {ride['time']}\n  Driver: @{ride['username']}\n\nPlease find another ride:\n  http://127.0.0.1:5000/find-ride\n\n— QuickLift Team"
-                mail.send(msg)
-            except Exception as e:
-                print(f"Email error for {passenger['email']}: {e}")
-        flash(f"Ride cancelled. {len(passengers)} passenger(s) notified by email.", "success")
-    except Exception as e:
-        db.rollback(); print(f"Cancel ride error: {e}"); flash("Something went wrong.", "error")
-    return redirect('/insights')
+    except Exception:
+        db.rollback()
+        raise
+    notified = 0
+    for passenger in passengers:
+        try:
+            msg = Message(subject="⚠️ QuickLift — Your ride has been cancelled",
+                          sender=app.config['MAIL_USERNAME'], recipients=[passenger['email']])
+            msg.body = f"<----------- QuickLift ----------->\n\nHi {passenger['fullname']},\n\nYour upcoming ride has been cancelled by the driver.\n\nCANCELLED RIDE:\n  From  : {ride['leaving_from']}\n  To    : {ride['going_to']}\n  Date  : {ride['date']} at {ride['time']}\n  Driver: @{ride['username']}\n\nPlease find another ride:\n  http://127.0.0.1:5000/find-ride\n\n— QuickLift Team"
+            mail.send(msg)
+            notified += 1
+        except Exception as e:
+            print(f"Email error for {passenger['email']}: {e}")
+    return notified
 
 # ── Ride Passengers ───────────────────────────────────────────
 @app.route('/ride-passengers/<int:ride_id>')
 def ride_passengers(ride_id):
     if 'user' not in session: return redirect('/login')
-    user_name  = get_username()
+    try:
+        ride, passengers = published_ride_passengers(ride_id, get_username())
+    except BookingRejected as error:
+        flash(str(error))
+        return redirect(url_for('insights'))
+    return render_template('ride_passengers.html', user=session['user'], ride=ride, passengers=passengers)
+
+
+def published_ride_passengers(ride_id, username):
     db, cursor = get_db()
-    cursor.execute("SELECT * FROM rides WHERE id = %s AND username = %s", (ride_id, user_name))
+    cursor.execute("SELECT * FROM rides WHERE id = %s AND username = %s", (ride_id, username))
     ride = cursor.fetchone()
     if not ride:
-        flash("Ride not found or unauthorized."); return redirect('/insights')
+        raise BookingRejected('Ride not found or unauthorized.', 'insights', status=404)
     cursor.execute("""
-        SELECT u.fullname, u.username, u.phnumber, u.city, u.gender, u.files,
-               b.id as booking_id, b.booking_date, b.seat_count,
+        SELECT COALESCE(NULLIF(u.fullname, ''), u.username) AS fullname,
+               u.username, u.phnumber, u.city, u.gender, u.files,
+               b.id as booking_id, b.booking_date, b.seat_count, b.status,
                COALESCE(b.pickup_name, %s) AS pickup_name,
                COALESCE(b.drop_name, %s) AS drop_name,
                b.segment_distance_km,
@@ -1568,7 +2083,7 @@ def ride_passengers(ride_id):
         WHERE b.ride_id = %s ORDER BY b.booking_date ASC
     """, (ride['leaving_from'], ride['going_to'], ride['price_per_seat'], ride_id))
     passengers = cursor.fetchall()
-    return render_template('ride_passengers.html', user=session['user'], ride=ride, passengers=passengers)
+    return ride, passengers
 
 # ── Profile — view ────────────────────────────────────────────
 @app.route('/profile/<username>')
@@ -1675,16 +2190,15 @@ def send_ride_notifications():
 
 def cleanup_expired_rides():
     try:
-        cleanup_db = mysql.connector.connect(**DB_CONFIG)
-        cleanup_cursor = cleanup_db.cursor()
-        cleanup_cursor.execute("""
-            UPDATE rides SET trip_status = 'expired'
-            WHERE trip_status = 'scheduled' AND TIMESTAMP(date, time) < NOW() - INTERVAL 1 DAY
-        """)
-        cleanup_db.commit()
-        cleanup_cursor.close(); cleanup_db.close()
-    except Exception as e:
-        print(f"Ride cleanup error: {e}")
+        with mysql.connector.connect(**DB_CONFIG) as cleanup_db:
+            with cleanup_db.cursor() as cleanup_cursor:
+                cleanup_cursor.execute("""
+                    DELETE FROM rides
+                    WHERE trip_status IN ('scheduled', 'expired') AND date < CURDATE()
+                """)
+            cleanup_db.commit()
+    except mysql.connector.Error:
+        app.logger.exception('Ride cleanup failed')
 
 scheduler.add_job(func=send_ride_notifications, trigger='interval', seconds=60,
                   id='ride_notification_job', replace_existing=True)

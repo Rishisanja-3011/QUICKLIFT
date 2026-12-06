@@ -51,6 +51,7 @@ query = """CREATE TABLE IF NOT EXISTS  rides (
     total_price DECIMAL(10,2),
     route_geojson MEDIUMTEXT,
     duration_minutes INT,
+    publish_request_id CHAR(32) CHARACTER SET ascii NULL UNIQUE,
     trip_status VARCHAR(16) NOT NULL DEFAULT 'scheduled',
     next_stop_order INT NOT NULL DEFAULT 0,
     at_stop BOOLEAN NOT NULL DEFAULT FALSE,
@@ -125,6 +126,7 @@ except mysql.connector.Error as err:
 
 add_column_if_missing("rides", "route_geojson MEDIUMTEXT NULL")
 add_column_if_missing("rides", "duration_minutes INT NULL")
+add_column_if_missing("rides", "publish_request_id CHAR(32) CHARACTER SET ascii NULL UNIQUE")
 add_column_if_missing("rides", "trip_status VARCHAR(16) NOT NULL DEFAULT 'scheduled'")
 add_column_if_missing("rides", "next_stop_order INT NOT NULL DEFAULT 0")
 add_column_if_missing("rides", "at_stop BOOLEAN NOT NULL DEFAULT FALSE")

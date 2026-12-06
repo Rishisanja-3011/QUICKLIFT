@@ -1,6 +1,8 @@
 Flask
+itsdangerous
 Flask-Mail
 Authlib
+cryptography
 mysql-connector-python
 requests
 APScheduler
