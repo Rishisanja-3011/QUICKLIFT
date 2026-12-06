@@ -7,7 +7,7 @@ import secrets
 import smtplib
 from threading import Lock
 from time import monotonic, sleep
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 try:
     from authlib.integrations.flask_client import OAuth
     from authlib.integrations.base_client.errors import OAuthError
@@ -304,10 +304,10 @@ def ride_route_summary(route, tolls):
     }
 
 
-def read_ride_plan(token, stage):
+def read_ride_plan(token, stage, username):
     try:
         plan = ride_plan_tokens.loads(token, max_age=3600)
-        if plan['username'] == get_username() and plan['stage'] == stage:
+        if plan['username'] == username and plan['stage'] == stage:
             return plan
     except (BadData, TypeError):
         pass
@@ -1144,7 +1144,7 @@ def publish():
         if not isinstance(fields, dict):
             return jsonify(error='Review a route before publishing.'), 400
         try:
-            plan = read_ride_plan(fields.get('plan_token'), 'review')
+            plan = read_ride_plan(fields.get('plan_token'), 'review', get_username())
             ride = publish_ride(get_username(), fields, plan=plan)
         except ValueError as error:
             return jsonify(error=str(error)), 400
@@ -1202,7 +1202,7 @@ def publish_stop_suggestions():
     if not isinstance(fields, dict):
         return jsonify(error='Choose a route first.'), 400
     try:
-        plan = read_ride_plan(fields.get('token'), 'route')
+        plan = read_ride_plan(fields.get('token'), 'route', get_username())
         excluded = {_stop_key(plan[key]['stop_name']) for key in ('start', 'end')}
         stops = [
             {'name': stop['stop_name'], 'latitude': stop['latitude'], 'longitude': stop['longitude']}
@@ -1225,35 +1225,62 @@ def publish_review_route():
     if not isinstance(selected_stops, list) or len(selected_stops) > 12:
         return jsonify(error='Choose up to 12 intermediate stops.'), 400
     try:
-        plan = read_ride_plan(fields.get('token'), 'route')
+        plan = read_ride_plan(fields.get('token'), 'route', get_username())
         route, stops = review_ride_route(plan, selected_stops)
-        token = ride_plan_tokens.dumps({
-            'username': get_username(), 'stage': 'review', 'route': route, 'stops': stops,
-            'request_id': secrets.token_hex(16),
-        })
-        seat_prices = {seats: ride_fares(route['distance_km'], seats)[1] for seats in range(1, 5)}
-        return jsonify(route=route, stops=stops, token=token, seat_prices=seat_prices)
+        return jsonify(route=route, stops=stops, **publish_fare_review(get_username(), 'review', route, stops))
     except ValueError as error:
         return jsonify(error=str(error)), 400
 
 
-def ride_fares(km, seats):
-    total = 40 + km * 12
-    return round(total, 2), round(total / seats, 2)
+FARE_ADJUSTMENT = Decimal('0.10')
+PAISA = Decimal('0.01')
 
 
-def publish_ride(username, fields, plan=None):
-    if plan:
-        start, end = plan['stops'][0], plan['stops'][-1]
-        fields = {**fields, 'leaving_from': start['stop_name'], 'going_to': end['stop_name'],
-                  'start_lat': start['latitude'], 'start_lon': start['longitude'],
-                  'dest_lat': end['latitude'], 'dest_lon': end['longitude']}
-    names = [fields.get(key) for key in ('leaving_from', 'going_to', 'vehicle')]
+def seat_fare_range(km, seats):
+    total = 40 + Decimal(str(km)) * 12
+    recommended = (total / seats).quantize(PAISA, rounding=ROUND_HALF_UP)
+    minimum = (recommended * (1 - FARE_ADJUSTMENT)).quantize(PAISA, rounding=ROUND_CEILING)
+    maximum = (recommended * (1 + FARE_ADJUSTMENT)).quantize(PAISA, rounding=ROUND_FLOOR)
+    return {'recommended': recommended, 'minimum': minimum, 'maximum': maximum}
+
+
+def seat_fare_options(km):
+    return {seats: seat_fare_range(km, seats) for seats in range(1, 5)}
+
+
+def publish_fare_review(username, stage, route, stops):
+    token = ride_plan_tokens.dumps({
+        'username': username, 'stage': stage, 'route': route, 'stops': stops,
+        'request_id': secrets.token_hex(16),
+    })
+    return {'token': token, 'seat_fares': seat_fare_options(route['distance_km'])}
+
+
+def choose_seat_fare(km, seats, requested):
+    fares = seat_fare_range(km, seats)
+    if requested is None:
+        return fares['recommended']
+    try:
+        price = Decimal(str(requested))
+    except InvalidOperation:
+        raise ValueError('Enter a valid fare per seat.') from None
+    if not price.is_finite():
+        raise ValueError('Enter a valid fare per seat.')
+    if not fares['minimum'] <= price <= fares['maximum']:
+        raise ValueError(f"Enter a fare between ₹{fares['minimum']:,.2f} and ₹{fares['maximum']:,.2f} per seat.")
+    rounded = price.quantize(PAISA)
+    if price != rounded:
+        raise ValueError('Enter a fare with at most two decimal places.')
+    return rounded
+
+
+def prepare_publish_route(fields):
+    names = [fields.get(key) for key in ('leaving_from', 'going_to')]
     if any(not isinstance(value, str) or not value.strip() for value in names):
-        raise ValueError('Choose a start city, destination city, and vehicle.')
-    leaving_from, going_to, vehicle = (value.strip() for value in names)
-    if len(leaving_from) > 255 or len(going_to) > 255 or len(vehicle) > 100:
-        raise ValueError('A city or vehicle name is too long.')
+        raise ValueError('Choose a start city and destination city.')
+    leaving_from, going_to = (value.strip() for value in names)
+    if max(len(leaving_from), len(going_to)) > 255:
+        raise ValueError('A city name is too long.')
     try:
         start_lat, start_lon, dest_lat, dest_lon = (
             float(fields.get(key)) for key in ('start_lat', 'start_lon', 'dest_lat', 'dest_lon')
@@ -1265,6 +1292,27 @@ def publish_ride(username, fields, plan=None):
         raise ValueError('Select valid start and destination cities.')
     if _stop_key(leaving_from) == _stop_key(going_to) or (start_lat, start_lon) == (dest_lat, dest_lon):
         raise ValueError('Choose two different cities.')
+    route = get_full_route(start_lat, start_lon, dest_lat, dest_lon)
+    if route is None:
+        route = {
+            'distance_km': get_road_distance(start_lat, start_lon, dest_lat, dest_lon),
+            'geometry': {'type': 'LineString', 'coordinates': [[start_lon, start_lat], [dest_lon, dest_lat]]},
+            'duration_minutes': None,
+        }
+    if route['distance_km'] <= 0:
+        raise ValueError('Could not calculate the route distance. Try again when the routing service is available.')
+    stops = _build_ride_stops(leaving_from, going_to, start_lat, start_lon, dest_lat, dest_lon,
+                              route['distance_km'], route['geometry'] if route['duration_minutes'] is not None else None)
+    return route, stops
+
+
+def publish_ride(username, fields, plan=None):
+    vehicle = fields.get('vehicle')
+    if not isinstance(vehicle, str) or not vehicle.strip():
+        raise ValueError('Choose a vehicle.')
+    vehicle = vehicle.strip()
+    if len(vehicle) > 100:
+        raise ValueError('The vehicle name is too long.')
     try:
         departure = datetime.strptime(f"{fields.get('date')} {fields.get('time')}", '%Y-%m-%d %H:%M')
     except ValueError:
@@ -1278,28 +1326,21 @@ def publish_ride(username, fields, plan=None):
         raise ValueError('Select one to four seats.')
     seats = int(seats)
 
-    route_data = plan['route'] if plan else get_full_route(start_lat, start_lon, dest_lat, dest_lon)
-    if route_data:
-        km = route_data['distance_km']
-        geometry = route_data['geometry']
-        duration = route_data['duration_minutes']
+    if plan:
+        route, stops = plan['route'], plan['stops']
+        leaving_from, going_to = (stop['stop_name'] for stop in (stops[0], stops[-1]))
     else:
-        km = get_road_distance(start_lat, start_lon, dest_lat, dest_lon)
-        geometry = {'type': 'LineString', 'coordinates': [[start_lon, start_lat], [dest_lon, dest_lat]]}
-        duration = None
-    if km <= 0:
-        raise ValueError('Could not calculate the route distance. Try again when the routing service is available.')
-    total_price, price_per_seat = ride_fares(km, seats)
+        route, stops = prepare_publish_route(fields)
+        leaving_from, going_to = fields['leaving_from'].strip(), fields['going_to'].strip()
+    km = route['distance_km']
+    price_per_seat = choose_seat_fare(km, seats, fields.get('price_per_seat'))
+    total_price = price_per_seat * seats
     db, cursor = get_db()
     try:
-        stops = plan['stops'] if plan else _build_ride_stops(
-            leaving_from, going_to, start_lat, start_lon, dest_lat, dest_lon,
-            km, geometry if route_data else None
-        )
         columns = ('username, leaving_from, going_to, date, time, seats, vehicle, '
                    'distance_km, price_per_seat, total_price, route_geojson, duration_minutes')
         values = (username, leaving_from, going_to, departure.date(), departure.strftime('%H:%M'), seats,
-                  vehicle, km, price_per_seat, total_price, json.dumps(geometry), duration)
+                  vehicle, km, price_per_seat, total_price, json.dumps(route['geometry']), route['duration_minutes'])
         if plan:
             columns += ', publish_request_id'
             values += (plan['request_id'],)
@@ -1323,8 +1364,8 @@ def publish_ride(username, fields, plan=None):
     except Exception:
         db.rollback()
         raise
-    return {'id': ride_id, 'distance_km': km, 'total_price': total_price,
-            'price_per_seat': price_per_seat, 'stop_count': len(stops)}
+    return {'id': ride_id, 'distance_km': km, 'total_price': float(total_price),
+            'price_per_seat': float(price_per_seat), 'stop_count': len(stops)}
 
 
 # ── Find Ride ─────────────────────────────────────────────────
@@ -1565,6 +1606,21 @@ def mobile_cities():
     return jsonify(cities=cities)
 
 
+@app.post('/api/mobile/v1/rides/review-fare')
+def mobile_review_fare():
+    username = get_mobile_username()
+    if not username:
+        return jsonify(error='Sign in again to continue.'), 401
+    fields = request.get_json(silent=True)
+    if not isinstance(fields, dict):
+        return jsonify(error='Choose a start city and destination city.'), 400
+    try:
+        route, stops = prepare_publish_route(fields)
+        return jsonify(**publish_fare_review(username, 'mobile-review', route, stops))
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+
+
 @app.post('/api/mobile/v1/rides')
 def mobile_publish_ride():
     username = get_mobile_username()
@@ -1574,7 +1630,9 @@ def mobile_publish_ride():
     if not isinstance(fields, dict):
         return jsonify(error='Send the ride details.'), 400
     try:
-        return jsonify(ride=publish_ride(username, fields)), 201
+        token = fields.get('plan_token')
+        plan = read_ride_plan(token, 'mobile-review', username) if token is not None else None
+        return jsonify(ride=publish_ride(username, fields, plan=plan)), 201
     except ValueError as error:
         return jsonify(error=str(error)), 400
 

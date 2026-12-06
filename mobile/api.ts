@@ -44,6 +44,11 @@ export type PublishedReceipt = {
   id: number; distance_km: number; total_price: number; price_per_seat: number; stop_count: number;
 };
 
+export type FareReview = {
+  token: string;
+  seat_fares: Record<number, { recommended: string; minimum: string; maximum: string }>;
+};
+
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) {
     super(message);
@@ -112,10 +117,17 @@ export async function lookupCities(account: Account, query: string) {
   return result.cities;
 }
 
-export async function publishRide(account: Account, start: City, end: City, date: string, time: string, vehicle: string, seats: number) {
-  const result = await request<{ ride: PublishedReceipt }>('/rides', account, {
+export function reviewRideFare(account: Account, start: City, end: City) {
+  return request<FareReview>('/rides/review-fare', account, {
     leaving_from: start.name, going_to: end.name, start_lat: start.latitude, start_lon: start.longitude,
-    dest_lat: end.latitude, dest_lon: end.longitude, date, time, vehicle, seats,
+    dest_lat: end.latitude, dest_lon: end.longitude,
+  }, 90000);
+}
+
+export async function publishRide(account: Account, review: FareReview, date: string, time: string,
+  vehicle: string, seats: number, pricePerSeat: string) {
+  const result = await request<{ ride: PublishedReceipt }>('/rides', account, {
+    plan_token: review.token, date, time, vehicle, seats, price_per_seat: pricePerSeat,
   }, 90000);
   return result.ride;
 }

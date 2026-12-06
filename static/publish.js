@@ -72,6 +72,7 @@ function showStage(next) {
     byId('publishDetails').hidden = next !== 'review';
     byId('ride_date').disabled = next !== 'review';
     byId('ride_time').disabled = next !== 'review';
+    byId('seatPrice').disabled = next !== 'review';
 }
 
 function redrawMap() {
@@ -376,10 +377,30 @@ async function showStops() {
     }
 }
 
+const seatPrice = byId('seatPrice');
+
+function updateFareButtons() {
+    const current = seatPrice.valueAsNumber;
+    byId('decreaseFare').disabled = seatPrice.disabled || current <= Number(seatPrice.min);
+    byId('increaseFare').disabled = seatPrice.disabled || current >= Number(seatPrice.max);
+}
+
 function showSeatPrice() {
     if (!review) return;
-    const seats = byId('seats').value;
-    byId('seatPrice').textContent = `${currency.format(review.seat_prices[seats])} per seat`;
+    const {recommended, minimum, maximum} = review.seat_fares[byId('seats').value];
+    seatPrice.min = minimum;
+    seatPrice.max = maximum;
+    seatPrice.value = recommended;
+    byId('fareRange').textContent = `Recommended ${currency.format(recommended)} · Allowed ${currency.format(minimum)} to ${currency.format(maximum)}`;
+    updateFareButtons();
+}
+
+function adjustFare(amount) {
+    const {recommended, minimum, maximum} = review.seat_fares[byId('seats').value];
+    const current = seatPrice.valueAsNumber;
+    const price = Number.isFinite(current) ? current : Number(recommended);
+    seatPrice.value = Math.min(Number(maximum), Math.max(Number(minimum), price + amount)).toFixed(2);
+    updateFareButtons();
 }
 
 async function loadReview() {
@@ -433,6 +454,9 @@ byId('backToRoutes').addEventListener('click', () => {
     redrawMap();
 });
 byId('seats').addEventListener('change', showSeatPrice);
+seatPrice.addEventListener('input', updateFareButtons);
+byId('decreaseFare').addEventListener('click', () => adjustFare(-1));
+byId('increaseFare').addEventListener('click', () => adjustFare(1));
 showStage('places');
 
 const today = new Date();
@@ -450,8 +474,9 @@ form.addEventListener('submit', async event => {
     if (stage !== 'review' || !review || button.disabled) return;
     const fields = Object.fromEntries(new FormData(form));
     fields.plan_token = review.token;
-    const controls = ['from_city', 'to_city', 'ride_date', 'ride_time', 'vehicle', 'seats', 'editStops', 'submitBtn'];
+    const controls = ['from_city', 'to_city', 'ride_date', 'ride_time', 'vehicle', 'seats', 'seatPrice', 'editStops', 'submitBtn'];
     controls.forEach(id => { byId(id).disabled = true; });
+    updateFareButtons();
     notice('publishNotice', 'Publishing your ride…');
     try {
         const result = await post(form.action, fields);
@@ -463,5 +488,6 @@ form.addEventListener('submit', async event => {
     } catch (error) {
         notice('publishNotice', error.message, true);
         controls.forEach(id => { byId(id).disabled = false; });
+        updateFareButtons();
     }
 });

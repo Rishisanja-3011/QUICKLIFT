@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Alert, Text, TextInput, View } from 'react-native';
-import { cancelBooking, cancelRide, getActivity, getPassengers, lookupCities, publishRide } from './api';
-import type { Account, Activity, City, Passenger, PublishedReceipt, PublishedRide } from './api';
+import { cancelBooking, cancelRide, getActivity, getPassengers, lookupCities, publishRide, reviewRideFare } from './api';
+import type { Account, Activity, City, FareReview, Passenger, PublishedReceipt, PublishedRide } from './api';
 import { Button, fare, styles } from './ui';
 
 type Workflow = {
@@ -60,6 +60,19 @@ export function PublishScreen({ account, pending, run, onViewActivity, revealTop
   const [vehicle, setVehicle] = useState(vehicles[0]);
   const [seats, setSeats] = useState(1);
   const [receipt, setReceipt] = useState<PublishedReceipt | null>(null);
+  const [review, setReview] = useState<FareReview | null>(null);
+  const [price, setPrice] = useState('');
+  const range = review?.seat_fares[seats];
+  const amount = Number(price);
+  const validPrice = range && /^\d+(?:\.\d{0,2})?$/.test(price)
+    && amount >= Number(range.minimum) && amount <= Number(range.maximum);
+
+  function adjustFare(change: number) {
+    if (!range) return;
+    const current = Number.isFinite(amount) && price ? amount : Number(range.recommended);
+    const next = Math.min(Number(range.maximum), Math.max(Number(range.minimum), current + change));
+    setPrice(next.toFixed(2));
+  }
 
   if (receipt) {
     return <View style={styles.card}>
@@ -73,8 +86,10 @@ export function PublishScreen({ account, pending, run, onViewActivity, revealTop
 
   return <View style={styles.card}>
     <Text accessibilityRole="header" style={styles.heading}>Publish a ride</Text>
-    <CityField label="Start city" city={start} onSelect={setStart} account={account} pending={pending} run={run} />
-    <CityField label="Destination city" city={end} onSelect={setEnd} account={account} pending={pending} run={run} />
+    <CityField label="Start city" city={start} onSelect={(city) => { setStart(city); setReview(null); }}
+      account={account} pending={pending} run={run} />
+    <CityField label="Destination city" city={end} onSelect={(city) => { setEnd(city); setReview(null); }}
+      account={account} pending={pending} run={run} />
     <Field label="Departure date" value={date} onChange={setDate} placeholder="YYYY-MM-DD" editable={!pending} />
     <Field label="Departure time" value={time} onChange={setTime} placeholder="HH:MM (24-hour)" editable={!pending} />
     <Text style={styles.label}>Vehicle</Text>
@@ -83,15 +98,39 @@ export function PublishScreen({ account, pending, run, onViewActivity, revealTop
     <Text style={styles.label}>Available seats</Text>
     <View style={styles.counter}>
       {[1, 2, 3, 4].map((number) => <Button key={number} label={String(number)} secondary={seats !== number}
-        disabled={pending} onPress={() => setSeats(number)} />)}
+        disabled={pending} onPress={() => {
+          if (seats === number) return;
+          setSeats(number);
+          setPrice(review?.seat_fares[number].recommended ?? '');
+        }} />)}
     </View>
-    <Button label="Publish ride" disabled={pending || !start || !end || !date.trim() || !time.trim()} onPress={() => {
-      if (!start || !end) return;
-      void run(async () => {
-        setReceipt(await publishRide(account, start, end, date.trim(), time.trim(), vehicle, seats));
-        revealTop();
-      });
-    }} />
+    <Button label={review ? 'Refresh fare' : 'Review fare'} secondary={!!review}
+      disabled={pending || !start || !end} onPress={() => {
+        if (!start || !end) return;
+        void run(async () => {
+          const result = await reviewRideFare(account, start, end);
+          setReview(result);
+          setPrice(result.seat_fares[seats].recommended);
+        });
+      }} />
+    {review && range && <>
+      <Text style={styles.label}>Fare per seat (₹)</Text>
+      <TextInput accessibilityLabel="Fare per seat in rupees" keyboardType="decimal-pad" value={price}
+        onChangeText={setPrice} style={styles.input} editable={!pending} />
+      <Text style={styles.muted}>Recommended {fare(range.recommended)} · Allowed {fare(range.minimum)} to {fare(range.maximum)}</Text>
+      <View style={styles.counter}>
+        <Button label="− ₹1" secondary disabled={pending || (!!price && amount <= Number(range.minimum))}
+          onPress={() => adjustFare(-1)} />
+        <Button label="+ ₹1" secondary disabled={pending || amount >= Number(range.maximum)}
+          onPress={() => adjustFare(1)} />
+      </View>
+      <Button label="Publish ride" disabled={pending || !validPrice || !date.trim() || !time.trim()} onPress={() => {
+        void run(async () => {
+          setReceipt(await publishRide(account, review, date.trim(), time.trim(), vehicle, seats, price));
+          revealTop();
+        });
+      }} />
+    </>}
   </View>;
 }
 

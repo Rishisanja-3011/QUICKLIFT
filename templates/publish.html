@@ -36,6 +36,9 @@
         .route-stop-row button { flex: none; padding: 5px 10px; }
         .route-notice { margin-top: 12px; }
         .route-notice[data-error="true"] { color: var(--color-error); }
+        .fare-controls { display: flex; gap: 8px; max-width: 260px; }
+        .fare-controls .form-control { min-width: 0; appearance: textfield; }
+        .fare-controls input::-webkit-inner-spin-button { appearance: none; }
         .publish-form [hidden] { display: none; }
         @media (max-width: 700px) {
             .publish-fields, .route-layout { grid-template-columns: 1fr; }
@@ -147,7 +150,16 @@
                         </select>
                     </div>
                 </div>
-                <p id="seatPrice" class="route-notice" aria-live="polite"></p>
+                <div class="form-group">
+                    <label class="form-label" for="seatPrice">Fare per seat (₹)</label>
+                    <div class="fare-controls">
+                        <button type="button" id="decreaseFare" class="btn btn-outline" aria-label="Decrease fare by ₹1">−</button>
+                        <input type="number" id="seatPrice" name="price_per_seat" class="form-control"
+                               step="0.01" inputmode="decimal" aria-describedby="fareRange" required disabled>
+                        <button type="button" id="increaseFare" class="btn btn-outline" aria-label="Increase fare by ₹1">+</button>
+                    </div>
+                    <p id="fareRange" class="route-notice route-muted" aria-live="polite"></p>
+                </div>
                 <button type="submit" class="btn btn-primary" id="submitBtn">Publish ride</button>
                 <p id="publishNotice" class="route-notice" role="status" hidden></p>
                 <a id="manageRide" class="btn btn-outline" hidden>Manage trip</a>
